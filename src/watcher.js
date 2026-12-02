@@ -288,15 +288,40 @@ function readRange(path, from, to) {
   let fd;
   try {
     fd = openSync(path, 'r');
-    const len = Math.min(to - from, MAX_READ_BYTES);
-    const buf = Buffer.alloc(len);
-    let read = 0;
-    while (read < len) {
-      const n = readSync(fd, buf, read, len - read, from + read);
-      if (n <= 0) break;
-      read += n;
+    function readChunk(pos) {
+      const len = Math.min(to - pos, MAX_READ_BYTES);
+      const buf = Buffer.alloc(len);
+      let read = 0;
+      while (read < len) {
+        const n = readSync(fd, buf, read, len - read, pos + read);
+        if (n <= 0) break;
+        read += n;
+      }
+      return buf.subarray(0, read);
     }
-    return buf.subarray(0, read);
+
+    const first = readChunk(from);
+    // Keep the normal per-tick batch bounded. If even the first line exceeds
+    // a chunk, however, stopping here would pin the offset forever. Continue
+    // in chunks until that line ends, without consuming the following batch.
+    if (first.includes(0x0a) || first.length < MAX_READ_BYTES) return first;
+
+    const chunks = [first];
+    let pos = from + first.length;
+    while (pos < to) {
+      const chunk = readChunk(pos);
+      if (chunk.length === 0) break;
+      const nl = chunk.indexOf(0x0a);
+      if (nl !== -1) {
+        chunks.push(chunk.subarray(0, nl + 1));
+        return Buffer.concat(chunks);
+      }
+      chunks.push(chunk);
+      pos += chunk.length;
+    }
+    // No newline yet: leave the persisted offset unchanged, just as for
+    // an ordinary partial record. Do not concatenate an incomplete line.
+    return Buffer.alloc(0);
   } catch {
     return Buffer.alloc(0);
   } finally {
