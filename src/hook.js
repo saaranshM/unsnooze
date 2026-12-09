@@ -21,7 +21,7 @@ import { spawnResumerIfNeeded, ensureDaemon } from './spawn.js';
 import { makeLogger } from './logger.js';
 import { addressHash } from './lease.js';
 import { prepareCalibrationSample, applyCalibrationToState } from './usage.js';
-import { claudeRecordEnv } from './sessions.js';
+import { claudeRecordEnv, heldByRemoteControl } from './sessions.js';
 
 const log = makeLogger('hook');
 
@@ -44,16 +44,31 @@ function classify(payload, raw) {
 
 export function hookContext(env = process.env, payload = {}) {
   const managedMux = env.UNSNOOZE_MUX;
-  const muxName = managedMux || (env.HERDR_PANE_ID ? 'herdr' : env.ZELLIJ_PANE_ID ? 'zellij' : 'tmux');
+  // A herdr-core tab (HC_TERMINAL_ID) only when no tmux runs inside it: a tmux
+  // started from a tab inherits the variable, and the tmux pane is the agent's.
+  const muxName = managedMux || (env.HERDR_PANE_ID ? 'herdr' : env.ZELLIJ_PANE_ID ? 'zellij'
+    : env.HC_TERMINAL_ID && !env.TMUX ? 'hc' : 'tmux');
   const pane = managedMux
     ? (env.UNSNOOZE_PANE || null)
     : (muxName === 'herdr' ? env.HERDR_PANE_ID
-      : muxName === 'zellij' ? env.ZELLIJ_PANE_ID : tmuxPaneFromEnv(env) || payload.tmux_pane) || null;
+      : muxName === 'zellij' ? env.ZELLIJ_PANE_ID
+        : muxName === 'hc' ? env.HC_TERMINAL_ID : tmuxPaneFromEnv(env) || payload.tmux_pane) || null;
   const paneOwner = muxName === 'herdr'
     ? (managedMux ? env.UNSNOOZE_PANE_OWNER : (env.HERDR_SESSION || 'default'))
     : muxName === 'zellij'
       ? (managedMux ? env.UNSNOOZE_PANE_OWNER : env.ZELLIJ_SESSION_NAME) || null
-      : null;
+      : muxName === 'hc'
+        ? (managedMux ? env.UNSNOOZE_PANE_OWNER : env.HC_TERMINAL_SOCKET) || null
+        : null;
+  // A Claude driven by another program (`claude rc`, `claude -p`, the SDK:
+  // entrypoint "sdk-cli") draws nothing in the pane it inherited — that screen
+  // is its parent's, and a wake message typed there would drive the parent
+  // instead. unsnooze's own headless revival runs without a TTY too, so it is
+  // "sdk-cli" as well; its pane is the handle on the process unsnooze launched.
+  const entrypoint = env.CLAUDE_CODE_ENTRYPOINT;
+  if (entrypoint && entrypoint !== 'cli' && managedMux !== 'headless') {
+    return { muxName, pane: null, paneOwner: null };
+  }
   return { muxName, pane, paneOwner };
 }
 
@@ -108,6 +123,10 @@ export async function runHook(rest = [], { ensureDaemonFn = ensureDaemon } = {})
     const cwd = payload.cwd || process.cwd();
     const detectedAt = Date.now();
     const sessionId = payload.session_id || agent.latestSessionId?.(cwd, detectedAt) || null;
+    if (agent.id === 'claude' && heldByRemoteControl(sessionId)) {
+      log(`StopFailure: session=${sessionId} is hosted by Remote Control (claude rc), which resumes it — not recorded`);
+      return 0;
+    }
 
     // Prefer the dated transcript entry over an undated pane scrape when the
     // agent keeps transcripts (claude). Yields both banner text and bannerAt.

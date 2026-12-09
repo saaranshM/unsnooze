@@ -1,6 +1,6 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -8,7 +8,7 @@ const DIR = mkdtempSync(join(tmpdir(), 'unsnooze-sessions-test-'));
 process.env.UNSNOOZE_CLAUDE_DIR = join(DIR, 'claude');
 
 const {
-  transcriptPath, approxTokens, lastUsageTokens, claudeRecordEnv,
+  transcriptPath, approxTokens, lastUsageTokens, claudeRecordEnv, claudeTerminalPids,
 } = await import('../src/sessions.js');
 
 after(() => rmSync(DIR, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }));
@@ -158,4 +158,23 @@ test('returns null for missing, empty, or usage-less files', () => {
   assert.equal(lastUsageTokens(join(DIR, 'nope.jsonl')), null);
   assert.equal(lastUsageTokens(fixture([''])), null);
   assert.equal(lastUsageTokens(fixture([noUsageEntry()])), null);
+});
+
+test('claudeTerminalPids lists the Claude processes drawing a conversation in a terminal', () => {
+  const dir = join(DIR, 'claude', 'sessions');
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, '101.json'), JSON.stringify({ pid: 101, sessionId: 'sess-a', entrypoint: 'cli' }));
+  writeFileSync(join(dir, '102.json'), JSON.stringify({ pid: 102, sessionId: 'sess-b', entrypoint: 'cli' }));
+  // A Claude from before the registry recorded an entrypoint.
+  writeFileSync(join(dir, '103.json'), JSON.stringify({ pid: 103, sessionId: 'sess-a' }));
+  // Driven by another program (`claude rc`, the SDK): it has no screen, and
+  // its terminal belongs to the program that runs it.
+  writeFileSync(join(dir, '107.json'), JSON.stringify({ pid: 107, sessionId: 'sess-a', entrypoint: 'sdk-cli' }));
+  writeFileSync(join(dir, '104.json'), '{not json');
+  writeFileSync(join(dir, '105.abc.key'), 'secret');
+  writeFileSync(join(dir, '106.json'), JSON.stringify({ sessionId: 'sess-a', entrypoint: 'cli' }));
+  assert.deepEqual(claudeTerminalPids('sess-a').sort(), [101, 103]);
+  assert.deepEqual(claudeTerminalPids('sess-z'), []);
+  assert.deepEqual(claudeTerminalPids(null), []);
+  assert.deepEqual(claudeTerminalPids('sess-a', join(DIR, 'missing')), []);
 });

@@ -1,6 +1,7 @@
 import tmux from './multiplexers/tmux.js';
 import zellij from './multiplexers/zellij.js';
 import herdr from './multiplexers/herdr.js';
+import hc from './multiplexers/hc.js';
 import cmux from './multiplexers/cmux.js';
 import headless from './multiplexers/headless.js';
 import { getConfig } from './settings.js';
@@ -19,7 +20,7 @@ export function backendCanType(backend) {
 }
 
 export function createMultiplexerFactory({
-  backends = { tmux, zellij, herdr, cmux, headless },
+  backends = { tmux, zellij, herdr, hc, cmux, headless },
   getSetting = () => getConfig('multiplexer'),
   env = process.env,
 } = {}) {
@@ -47,6 +48,10 @@ export function createMultiplexerFactory({
     if (env.HERDR_ENV) return 'herdr';
     if (env.ZELLIJ) return 'zellij';
     if (env.TMUX) return 'tmux';
+    // A herdr-core tab. After tmux/zellij/herdr: a multiplexer started inside
+    // a tab inherits HC_TERMINAL_ID, and its own pane is the agent's. Never
+    // picked as merely "installed" below: hc cannot wrap a plain shell.
+    if (env.HC_TERMINAL_ID) return 'hc';
     // Checked after tmux/zellij: an agent can run tmux inside a cmux surface,
     // in which case both TMUX and CMUX_SOCKET_PATH are set and the inner
     // tmux session is what should be driven.

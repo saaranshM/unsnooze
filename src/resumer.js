@@ -284,6 +284,9 @@ function reopenEnv(rec, leaseId, target) {
   if (rec.mux === 'zellij' || rec.mux === 'herdr') {
     env.UNSNOOZE_PANE_OWNER = target || rec.paneOwner || rec.muxSession || '';
   }
+  // herdr-core addresses terminals per server, and its owner is that server's
+  // socket — never a session name, which hc would read as no server at all.
+  if (rec.mux === 'hc') env.UNSNOOZE_PANE_OWNER = rec.paneOwner || '';
   env.UNSNOOZE_LEASE_ID = leaseId;
   return env;
 }
@@ -488,6 +491,7 @@ export async function assessPane(rec, agent, { mux, matchesLease = leaseMatches 
 export async function planFor(rec, {
   mux = resolveRecordMux(rec), matchesLease = leaseMatches,
   fingerprint = workspaceFingerprint, contextTokens = null, now = Date.now(),
+  paneFinders = defaultPaneFinders,
 } = {}) {
   const agent = getAgent(rec.agent);
   const gates = [];
@@ -598,7 +602,7 @@ export async function planFor(rec, {
       + ' knows its session id — reviving both would clone the conversation');
     return { ...base, action: 'superseded', target: { key: superseded.key } };
   }
-  const { matches, failed } = await lookupExistingPane(rec, agent, mux);
+  const { matches, failed } = await lookupExistingPane(rec, agent, mux, paneFinders);
   if (failed) {
     gates.push('existing-pane lookup failed — dispatch counts it as a failed attempt');
     return { ...base, action: 'retry', target: { pane: rec.pane } };
@@ -610,14 +614,14 @@ export async function planFor(rec, {
   if (matches.length === 1) {
     const [hit] = matches;
     if (foreignStamp(hit, rec)) {
-      gates.push(`existing pane ${hit.paneOwner}:${hit.pane} is owned by another unsnooze — left to it, dispatch counts it as a failed attempt`);
+      gates.push(`existing pane ${paneLabel(hit)} is owned by another unsnooze — left to it, dispatch counts it as a failed attempt`);
       return { ...base, action: 'retry', target: { pane: hit.pane } };
     }
     if (hit.status === 'working') {
-      gates.push(`existing pane ${hit.paneOwner}:${hit.pane} holds this session and herdr reports it working — deferring`);
+      gates.push(`existing pane ${paneLabel(hit)} holds this session and ${hit.finder.name} reports it working — deferring`);
       return { ...base, action: 'busy', target: { pane: hit.pane } };
     }
-    gates.push(`found existing pane ${hit.paneOwner}:${hit.pane} by session id — would resume there if idle (no new tab)`);
+    gates.push(`found existing pane ${paneLabel(hit)} by session id — would resume there if idle (no new tab)`);
     return { ...base, action: 'inject', target: { pane: hit.pane, session: hit.paneOwner }, message };
   }
   const target = await reviveTarget(mux, rec);
@@ -633,32 +637,52 @@ export async function planFor(rec, {
 
 // An existing pane that already holds this conversation, found by agent
 // session id (never by cwd). Only multiplexers that expose findSessionPanes
-// (herdr) can answer; a record with no recorded mux is also tried against herdr
-// when it is installed, since transcript detection never learns the pane —
-// unless its origin is a GUI app, which herdr cannot be hosting.
+// (herdr, herdr-core) can answer. A record with no pane is also tried against
+// every one of them that is installed, since transcript detection never learns
+// the pane (and a hook outside any known multiplexer records none) — unless its
+// origin is a GUI app, which no terminal can be hosting.
 const GUI_ORIGIN = /desktop|vscode|jetbrains|ide/i;
+const PANE_FINDER_MUXES = ['herdr', 'hc'];
 
-function existingPaneFinder(rec, mux) {
-  if (!rec.sessionId) return null;
-  if (typeof mux?.findSessionPanes === 'function') return mux;
-  // Transcript records carry the default backend's name but no pane.
-  if (rec.mux && rec.mux !== 'herdr' && rec.pane) return null;
-  if (rec.origin && GUI_ORIGIN.test(rec.origin)) return null;
-  try {
-    const herdr = getMultiplexer('herdr');
-    return herdr.available() ? herdr : null;
-  } catch { return null; }
+function defaultPaneFinders() {
+  const finders = [];
+  for (const name of PANE_FINDER_MUXES) {
+    try {
+      const finder = getMultiplexer(name);
+      if (finder.available()) finders.push(finder);
+    } catch { /* not this one */ }
+  }
+  return finders;
 }
 
-async function lookupExistingPane(rec, agent, mux) {
-  const finder = existingPaneFinder(rec, mux);
-  if (!finder) return { finder: null, matches: [] };
+function existingPaneFinders(rec, mux, paneFinders) {
+  if (!rec.sessionId) return [];
+  if (typeof mux?.findSessionPanes === 'function') return [mux];
+  // Transcript records carry the default backend's name but no pane.
+  if (rec.mux && !PANE_FINDER_MUXES.includes(rec.mux) && rec.pane) return [];
+  if (rec.origin && GUI_ORIGIN.test(rec.origin)) return [];
+  return paneFinders();
+}
+
+// Every match, from every finder, each tagged with the backend that found it.
+async function lookupExistingPane(rec, agent, mux, paneFinders = defaultPaneFinders) {
+  const matches = [];
   try {
-    return { finder, matches: await finder.findSessionPanes(rec.sessionId, { agent: agent.id }) };
+    for (const finder of existingPaneFinders(rec, mux, paneFinders)) {
+      for (const hit of await finder.findSessionPanes(rec.sessionId, { agent: agent.id })) {
+        matches.push({ ...hit, finder });
+      }
+    }
   } catch (err) {
     log(`${rec.key}: existing-pane lookup failed: ${err.message}`);
-    return { finder, matches: [], failed: err };
+    return { matches: [], failed: err };
   }
+  return { matches };
+}
+
+// `owner:pane` where the backend scopes panes to an owner, else the pane.
+function paneLabel({ paneOwner, pane }) {
+  return paneOwner ? `${paneOwner}:${pane}` : String(pane);
 }
 
 // A pane stamped by a different unsnooze owner is tracked (and will be
@@ -682,8 +706,8 @@ function giveUpOnExistingPane(rec, reason, notifier = notify) {
 // identity is then the exact agent session id plus the agent still running in
 // the pane (a shell is refused downstream). Returns { rec, mux } to resume
 // into, a dispatch outcome when this stop ends here, or null to reopen.
-async function adoptExistingPane(rec, agent, mux, notifier) {
-  const { finder, matches, failed } = await lookupExistingPane(rec, agent, mux);
+async function adoptExistingPane(rec, agent, mux, notifier, paneFinders) {
+  const { matches, failed } = await lookupExistingPane(rec, agent, mux, paneFinders);
   if (failed) {
     // Charged as an attempt, so a herdr that keeps failing reaches the normal
     // give-up path instead of silently holding the record.
@@ -694,25 +718,33 @@ async function adoptExistingPane(rec, agent, mux, notifier) {
   }
   if (matches.length === 0) return null;
   if (matches.length > 1) {
-    const panes = matches.map(m => `${m.paneOwner}:${m.pane}`).join(', ');
+    const panes = matches.map(paneLabel).join(', ');
+    const backends = [...new Set(matches.map(m => m.finder.name))].join('/');
     return { outcome: giveUpOnExistingPane(rec,
-      `found ${matches.length} herdr panes for this session (${panes}) — not guessing, resume it by hand`, notifier) };
+      `found ${matches.length} ${backends} panes for this session (${panes}) — not guessing, resume it by hand`, notifier) };
   }
   const [hit] = matches;
+  const { finder } = hit;
   if (foreignStamp(hit, rec)) {
     // Not typed into, and charged as an attempt: if that owner never resumes
     // it, the normal give-up path still ends the stop.
     if (!transitionStopEpisode(rec, 'stopped', {
-      lastError: `existing pane ${hit.paneOwner}:${hit.pane} is owned by another unsnooze — left to it`,
+      lastError: `existing pane ${paneLabel(hit)} is owned by another unsnooze — left to it`,
     }, { expect: ['stopped'] })) return { outcome: 'stale' };
     return { outcome: 'retry' };
   }
-  // herdr's own agent status catches a busy agent the screen scrape can miss.
+  // The multiplexer's own agent status catches a busy agent the screen scrape can miss.
   if (hit.status === 'working') return { outcome: 'busy' };
   // Already pointed at it and it was not safe to resume: a new tab would clone it.
   if (hit.pane === rec.pane && hit.paneOwner === rec.paneOwner) {
     return { outcome: giveUpOnExistingPane(rec,
-      `herdr pane ${hit.paneOwner}:${hit.pane} holds this session but is not safe to type into — resume it there by hand`, notifier) };
+      `${finder.name} pane ${paneLabel(hit)} holds this session but is not safe to type into — resume it there by hand`, notifier) };
+  }
+  const bound = finder.bind ? finder.bind(hit.paneOwner) : finder;
+  // What a user attaches to: herdr's session (the owner), herdr-core's terminal.
+  let muxSession = hit.paneOwner;
+  if (typeof bound.sessionForPane === 'function') {
+    try { muxSession = (await bound.sessionForPane(hit.pane)) ?? hit.paneOwner; } catch { /* keep the owner */ }
   }
   const cutoff = stopEpisodeAt(rec);
   let adopted = null;
@@ -720,15 +752,15 @@ async function adoptExistingPane(rec, agent, mux, notifier) {
     const current = state.sessions[rec.key];
     if (current?.status !== 'stopped' || stopEpisodeAt(current) !== cutoff) return state;
     Object.assign(current, {
-      mux: 'herdr', pane: hit.pane, paneOwner: hit.paneOwner, muxSession: hit.paneOwner,
+      mux: finder.name, pane: hit.pane, paneOwner: hit.paneOwner, muxSession,
       leaseId: hit.stamp,
     });
     adopted = { ...current };
     return state;
   });
   if (!adopted) return null;
-  log(`${rec.key}: found existing herdr pane ${hit.paneOwner}:${hit.pane} by session id — resuming there`);
-  return { rec: adopted, mux: finder.bind ? finder.bind(hit.paneOwner) : finder };
+  log(`${rec.key}: found existing ${finder.name} pane ${paneLabel(hit)} by session id — resuming there`);
+  return { rec: adopted, mux: bound };
 }
 
 // Ordered safety decision. Returns: already-resumed | busy | retry | progress |
@@ -737,7 +769,7 @@ export async function dispatchOne(rec, {
   mux = resolveRecordMux(rec), resolveMux = null,
   resumeMessage, selfCmd = selfCommand(), fingerprint = workspaceFingerprint,
   notifier = notify, matchesLease = leaseMatches, contextTokens = null,
-  adoptExisting = true, adopted = false,
+  adoptExisting = true, adopted = false, paneFinders = defaultPaneFinders,
 } = {}) {
   resolveMux ||= () => mux;
   const key = rec.key;
@@ -818,15 +850,15 @@ export async function dispatchOne(rec, {
       }
       const why = agent.isForegroundCommand(a.cmd) ? 'is not safe to type into' : 'no longer runs the agent';
       return giveUpOnExistingPane(rec,
-        `herdr pane ${rec.paneOwner}:${rec.pane} holds this session but ${why} — resume it there by hand`, notifier);
+        `${rec.mux} pane ${paneLabel(rec)} holds this session but ${why} — resume it there by hand`, notifier);
     }
     if (adoptExisting) {
-      const found = await adoptExistingPane(rec, agent, mux, notifier);
+      const found = await adoptExistingPane(rec, agent, mux, notifier, paneFinders);
       if (found?.outcome) return found.outcome;
       if (found) {
         return dispatchOne(found.rec, {
           mux: found.mux, resolveMux, resumeMessage: baseMessage, selfCmd,
-          fingerprint, notifier, matchesLease, contextTokens, adoptExisting: false, adopted: true,
+          fingerprint, notifier, matchesLease, contextTokens, adoptExisting: false, adopted: true, paneFinders,
         });
       }
     }
