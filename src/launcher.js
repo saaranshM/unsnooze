@@ -33,6 +33,11 @@ export function resolvePaneOwner(muxName, env = process.env) {
     return (env.UNSNOOZE_MUX === 'zellij'
       ? env.UNSNOOZE_PANE_OWNER : env.ZELLIJ_SESSION_NAME) || null;
   }
+  // herdr-core: the server socket the tab lives on (see multiplexers/hc.js).
+  if (muxName === 'hc') {
+    return (env.UNSNOOZE_MUX === 'hc'
+      ? env.UNSNOOZE_PANE_OWNER : env.HC_TERMINAL_SOCKET) || null;
+  }
   return null;
 }
 

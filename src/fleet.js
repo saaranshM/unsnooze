@@ -852,7 +852,8 @@ export function attachHintRemote(dest, muxName, muxSession) {
   // that reattaches to a surface, so omit the hint (see attachHint).
   if (muxName === 'cmux') return null;
   const inner = muxName === 'herdr' ? `herdr session attach ${muxSession}`
-    : muxName === 'zellij' ? `zellij attach ${muxSession}` : `tmux new -A -s ${muxSession}`;
+    : muxName === 'hc' ? `hc attach ${muxSession}`
+      : muxName === 'zellij' ? `zellij attach ${muxSession}` : `tmux new -A -s ${muxSession}`;
   return `ssh -t ${dest} '${inner}'`;
 }
 

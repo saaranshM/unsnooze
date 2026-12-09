@@ -4,7 +4,7 @@
 // size before waking it (contextGuard). Rate-limit banner reads live in
 // watchers/claude.js (latestRateLimitFromTranscript).
 
-import { readdirSync, statSync, openSync, readSync, closeSync } from 'node:fs';
+import { readdirSync, readFileSync, statSync, openSync, readSync, closeSync } from 'node:fs';
 import { join } from 'node:path';
 import { CLAUDE_DIR } from './config.js';
 
@@ -55,6 +55,30 @@ export function latestSessionId(cwd, aroundTs = null) {
 // makes them ordinary filenames. Returns null for anything else, which every
 // caller already reports as "no transcript".
 const SAFE_SESSION_ID_RE = /^[A-Za-z0-9._-]{1,128}$/;
+
+// The Claude Code processes drawing this conversation in a terminal, read from
+// the registry each Claude writes as <config>/sessions/<pid>.json. This is how
+// a multiplexer that cannot see agent session ids itself (herdr-core) finds the
+// terminal a conversation is open in. Only the terminal UI counts
+// (entrypoint "cli", or no entrypoint from a Claude older than the field): a
+// Claude driven by another program (`claude rc`, the SDK: "sdk-cli") has no
+// screen to type into, and its terminal belongs to that program. Liveness is
+// the caller's business: a record can outlive its process.
+export function claudeTerminalPids(sessionId, dir = join(CLAUDE_DIR, 'sessions')) {
+  if (!sessionId) return [];
+  let names;
+  try { names = readdirSync(dir); } catch { return []; }
+  const pids = [];
+  for (const name of names) {
+    if (!name.endsWith('.json')) continue;
+    let record;
+    try { record = JSON.parse(readFileSync(join(dir, name), 'utf8')); } catch { continue; }
+    if (record?.sessionId !== sessionId || !Number.isInteger(record.pid)) continue;
+    if (record.entrypoint !== undefined && record.entrypoint !== 'cli') continue;
+    pids.push(record.pid);
+  }
+  return pids;
+}
 
 export function transcriptPath(cwd, sessionId, { claudeDir = CLAUDE_DIR } = {}) {
   const id = String(sessionId ?? '');
