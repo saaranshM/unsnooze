@@ -7,6 +7,7 @@
 import { readdirSync, readFileSync, statSync, openSync, readSync, closeSync } from 'node:fs';
 import { join } from 'node:path';
 import { CLAUDE_DIR } from './config.js';
+import { pidAlive } from './spawn.js';
 
 // Claude Code maps a cwd to a project dir by replacing every '/' and '.' with '-'.
 export function dashCwd(cwd) {
@@ -56,28 +57,47 @@ export function latestSessionId(cwd, aroundTs = null) {
 // caller already reports as "no transcript".
 const SAFE_SESSION_ID_RE = /^[A-Za-z0-9._-]{1,128}$/;
 
-// The Claude Code processes drawing this conversation in a terminal, read from
-// the registry each Claude writes as <config>/sessions/<pid>.json. This is how
-// a multiplexer that cannot see agent session ids itself (herdr-core) finds the
-// terminal a conversation is open in. Only the terminal UI counts
-// (entrypoint "cli", or no entrypoint from a Claude older than the field): a
-// Claude driven by another program (`claude rc`, the SDK: "sdk-cli") has no
-// screen to type into, and its terminal belongs to that program. Liveness is
-// the caller's business: a record can outlive its process.
-export function claudeTerminalPids(sessionId, dir = join(CLAUDE_DIR, 'sessions')) {
+// Claude's own registry of its running processes: one <pid>.json per process,
+// naming the conversation it has open. A record can outlive its process.
+const REGISTRY_DIR = join(CLAUDE_DIR, 'sessions');
+
+function registryRecords(sessionId, dir) {
   if (!sessionId) return [];
   let names;
   try { names = readdirSync(dir); } catch { return []; }
-  const pids = [];
+  const records = [];
   for (const name of names) {
     if (!name.endsWith('.json')) continue;
     let record;
     try { record = JSON.parse(readFileSync(join(dir, name), 'utf8')); } catch { continue; }
-    if (record?.sessionId !== sessionId || !Number.isInteger(record.pid)) continue;
-    if (record.entrypoint !== undefined && record.entrypoint !== 'cli') continue;
-    pids.push(record.pid);
+    if (record?.sessionId === sessionId && Number.isInteger(record.pid)) records.push(record);
   }
-  return pids;
+  return records;
+}
+
+// The Claude Code processes drawing this conversation in a terminal. This is
+// how a multiplexer that cannot see agent session ids itself (herdr-core) finds
+// the terminal a conversation is open in. Only the terminal UI counts
+// (entrypoint "cli", or no entrypoint from a Claude older than the field): a
+// Claude driven by another program (`claude rc`, the SDK: "sdk-cli") has no
+// screen to type into, and its terminal belongs to that program. Liveness is
+// the caller's business.
+export function claudeTerminalPids(sessionId, dir = REGISTRY_DIR) {
+  return registryRecords(sessionId, dir)
+    .filter(record => record.entrypoint === undefined || record.entrypoint === 'cli')
+    .map(record => record.pid);
+}
+
+// Whether `claude rc` (Remote Control) is hosting this conversation. rc runs
+// each session as a long-lived SDK child that it alone drives and that waits
+// out a limit stop, so reopening the conversation elsewhere would make a second
+// live copy of it. Such a child is the record with a bridgeSessionId that is
+// not the terminal UI: a TUI with /remote-control switched on has a bridge id
+// too, but it is still the terminal's to resume. `claude -p` and unsnooze's own
+// headless revival are "sdk-cli" without a bridge, held by nothing once they stop.
+export function heldByRemoteControl(sessionId, dir = REGISTRY_DIR, isAlive = pidAlive) {
+  return registryRecords(sessionId, dir).some(record => record.bridgeSessionId
+    && record.entrypoint !== undefined && record.entrypoint !== 'cli' && isAlive(record.pid));
 }
 
 export function transcriptPath(cwd, sessionId, { claudeDir = CLAUDE_DIR } = {}) {

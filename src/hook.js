@@ -21,7 +21,7 @@ import { spawnResumerIfNeeded, ensureDaemon } from './spawn.js';
 import { makeLogger } from './logger.js';
 import { addressHash } from './lease.js';
 import { prepareCalibrationSample, applyCalibrationToState } from './usage.js';
-import { claudeRecordEnv } from './sessions.js';
+import { claudeRecordEnv, heldByRemoteControl } from './sessions.js';
 
 const log = makeLogger('hook');
 
@@ -60,11 +60,15 @@ export function hookContext(env = process.env, payload = {}) {
       : muxName === 'hc'
         ? (managedMux ? env.UNSNOOZE_PANE_OWNER : env.HC_TERMINAL_SOCKET) || null
         : null;
-  // A Claude driven by another program (`claude rc`, the SDK: entrypoint
-  // "sdk-cli") draws nothing in the pane it inherited — that screen is its
-  // parent's, and a wake message typed there would drive the parent instead.
+  // A Claude driven by another program (`claude rc`, `claude -p`, the SDK:
+  // entrypoint "sdk-cli") draws nothing in the pane it inherited — that screen
+  // is its parent's, and a wake message typed there would drive the parent
+  // instead. unsnooze's own headless revival runs without a TTY too, so it is
+  // "sdk-cli" as well; its pane is the handle on the process unsnooze launched.
   const entrypoint = env.CLAUDE_CODE_ENTRYPOINT;
-  if (entrypoint && entrypoint !== 'cli') return { muxName, pane: null, paneOwner: null };
+  if (entrypoint && entrypoint !== 'cli' && managedMux !== 'headless') {
+    return { muxName, pane: null, paneOwner: null };
+  }
   return { muxName, pane, paneOwner };
 }
 
@@ -119,6 +123,10 @@ export async function runHook(rest = [], { ensureDaemonFn = ensureDaemon } = {})
     const cwd = payload.cwd || process.cwd();
     const detectedAt = Date.now();
     const sessionId = payload.session_id || agent.latestSessionId?.(cwd, detectedAt) || null;
+    if (agent.id === 'claude' && heldByRemoteControl(sessionId)) {
+      log(`StopFailure: session=${sessionId} is hosted by Remote Control (claude rc), which resumes it — not recorded`);
+      return 0;
+    }
 
     // Prefer the dated transcript entry over an undated pane scrape when the
     // agent keeps transcripts (claude). Yields both banner text and bannerAt.

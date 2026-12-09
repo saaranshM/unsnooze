@@ -27,6 +27,7 @@ import { ROLLOUT_RE, rolloutId } from './agents/codex.js';
 import { parseResetTime, resetAtMs, sourceRank } from './time-parser.js';
 import { getAgent } from './agents/index.js';
 import { modelRemedy } from './patterns.js';
+import { heldByRemoteControl } from './sessions.js';
 import { upsertSession, readState, updateState } from './state.js';
 import { getConfig } from './settings.js';
 import { notify } from './notify.js';
@@ -173,6 +174,12 @@ export function dispatchCandidate(c) {
   // A window prime's own rollout (prime.js runs codex in PRIME_DIR) hitting a
   // limit is not a session — reviving it would spend quota on nothing.
   if (isPrimeDir(c.cwd)) return;
+  // `claude rc` keeps hosting its conversations through a limit stop and
+  // resumes them itself: reopening one here would be a second live copy.
+  if (c.agent === 'claude' && heldByRemoteControl(c.sessionId)) {
+    log(`limit stop via transcript: session=${c.sessionId} is hosted by Remote Control (claude rc) — not recorded`);
+    return;
+  }
   const detectedAt = c.timestampMs || Date.now();
   const bannerAt = c.timestampMs || null;
   let at, source;
