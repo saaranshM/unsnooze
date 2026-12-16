@@ -15,7 +15,8 @@ const DAY_INDEX = { sun: 0, mon: 1, tue: 2, wed: 3, thu: 4, fri: 5, sat: 6 };
 const MIDNIGHT_ROLL_MAX_MS = 6 * 3_600_000;
 // Month-date weekly form (transcript/API error text):
 //   "resets Jul 4 at 12:30am (Asia/Calcutta)"
-const RESET_DATE_REGEX = /resets?\s+(?:on\s+)?(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\s+(\d{1,2})(?:st|nd|rd|th)?(?:,?\s+\d{4})?\s+(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\s*(?:\(([^)]+)\))?/i;
+// Also: "resets Nov 26, 8am (Europe/Paris)" and "resets Thu, Nov 26 at 8:00 AM" (#68).
+const RESET_DATE_REGEX = /resets?\s+(?:on\s+)?(?:(?:mon|tue|wed|thu|fri|sat|sun)[a-z]*,?\s+)?(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\s+(\d{1,2})(?:st|nd|rd|th)?(?:,?\s+\d{4})?,?\s+(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\s*(?:\(([^)]+)\))?/i;
 
 // Codex CLI forms ("try again at …", local time):
 //   same day:  "or try again at 3:51 PM."

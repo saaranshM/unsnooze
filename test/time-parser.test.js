@@ -284,3 +284,13 @@ test('undated banner hours-stale stays past → due-now (no blind +24h)', () => 
   const { at } = resetAtMs(parseResetTime('resets 3pm (UTC)'), { now, marginMs: 0 });
   assert.ok(at <= now.getTime(), `expected past, got ${new Date(at).toISOString()}`);
 });
+
+test('weekly banner with a comma after the date, and a weekday-prefixed date (#68)', () => {
+  const a = parseResetTime("You've hit your weekly limit · resets Nov 26, 8am (Europe/Paris) · out of usage credits");
+  assert.deepEqual(a, { month: 10, dayOfMonth: 26, hour: 8, minute: 0, timezone: 'Europe/Paris', ambiguous: false, day: null });
+  const b = parseResetTime("You've hit your weekly limit · resets Thu, Nov 26 at 8:00 AM");
+  assert.deepEqual(b, { month: 10, dayOfMonth: 26, hour: 8, minute: 0, timezone: null, ambiguous: false, day: null });
+  const at = resetAtMs(a, { marginMs: 0, now: new Date('2026-11-24T20:05:00Z') });
+  assert.equal(at.source, 'absolute');
+  assert.equal(new Date(at.at).toISOString(), '2026-11-26T07:00:00.000Z');
+});

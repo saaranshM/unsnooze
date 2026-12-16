@@ -533,6 +533,7 @@ export function installDaemonAutostart({
 // to be inspected directly. Returns null when there is nothing to report
 // (no unit, no baked PATH, or a PATH that works).
 export function daemonPathBroken({ platform = process.platform, dir = null, muxBin = 'tmux' } = {}) {
+  if (muxBin === 'headless') return null;   // built-in backend, no binary to find (#69)
   const unit = autostartUnitPath({ platform, dir });
   if (!unit || !existsSync(unit)) return null;   // not a daemon-autostart user
   let content;

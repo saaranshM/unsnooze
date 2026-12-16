@@ -126,6 +126,6 @@ export default {
   launchArgs(message) { return { args: [], messageViaPane: true }; },
   latestSessionId,
   isForegroundCommand(cmd) {
-    return cmd === 'agy' || cmd === 'node' || cmd === 'unsnooze';
+    return cmd === 'agy' || cmd === 'antigravity' || cmd === 'node' || cmd === 'unsnooze';
   },
 };

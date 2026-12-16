@@ -234,3 +234,16 @@ test('a detection after close submission cannot retain the closing pane generati
   assert.deepEqual(closed, ['%close-race']);
   assert.equal(readState().sessions['reap-close-new'].pane, null);
 });
+
+test('pidAlive rejects a Linux non-leader thread id (#72)', { skip: process.platform !== 'linux' }, async () => {
+  const { readdirSync } = await import('node:fs');
+  const { Worker } = await import('node:worker_threads');
+  const w = new Worker('setInterval(() => {}, 1000)', { eval: true });
+  await new Promise(r => w.once('online', r));
+  try {
+    const tid = readdirSync('/proc/self/task').map(Number).find(t => t !== process.pid);
+    assert.ok(tid, 'a worker thread exists');
+    assert.equal(pidAlive(tid), false);
+    assert.equal(pidAlive(process.pid), true);
+  } finally { await w.terminate(); }
+});
