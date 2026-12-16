@@ -10,7 +10,7 @@
 //  - stale entries (older than freshnessMs) are dropped
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync, appendFileSync, mkdirSync, truncateSync } from 'node:fs';
+import { mkdtempSync, rmSync, readFileSync, writeFileSync, appendFileSync, mkdirSync, truncateSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -102,6 +102,49 @@ test('a partial (unterminated) line waits for its newline', async () => {
   await watcher.tick();
   assert.equal(stops.length, 1);
   assert.equal(stops[0].sessionId, 'split-stop');
+});
+
+test('oversized complete JSONL records do not pin the offset', async () => {
+  const { root, stops, watcher, offsetsPath } = newSetup('oversized');
+  const file = join(root, 'large.jsonl');
+  writeFileSync(file, '');
+  await watcher.tick();
+
+  // Put a multibyte character across the 10 MiB read boundary.
+  const prefix = '{"type":"compacted","text":"';
+  const big = prefix + 'x'.repeat(10 * 1024 * 1024 - Buffer.byteLength(prefix) - 1)
+    + '中文' + 'x'.repeat(11 * 1024 * 1024) + '"}\n';
+  const stop = limitLine({ sessionId: 'after-large' });
+  appendFileSync(file, big + stop);
+
+  await watcher.tick();
+  assert.equal(JSON.parse(readFileSync(offsetsPath, 'utf8'))[file], Buffer.byteLength(big));
+  await watcher.tick();
+  assert.equal(stops.length, 1);
+  assert.equal(stops[0].sessionId, 'after-large');
+  assert.equal(JSON.parse(readFileSync(offsetsPath, 'utf8'))[file], Buffer.byteLength(big + stop));
+  await watcher.tick();
+  assert.equal(stops.length, 1);
+});
+
+test('oversized partial JSONL record waits for newline and is not discarded', async () => {
+  const { root, stops, watcher, offsetsPath } = newSetup('oversized-partial');
+  const file = join(root, 'large.jsonl');
+  writeFileSync(file, '');
+  await watcher.tick();
+
+  const full = limitLine({ sessionId: 'large-stop', padding: 'x'.repeat(12 * 1024 * 1024) });
+  appendFileSync(file, full.slice(0, -1));
+  await watcher.tick();
+  assert.equal(stops.length, 0);
+  assert.equal(JSON.parse(readFileSync(offsetsPath, 'utf8'))[file], 0);
+  appendFileSync(file, '\n');
+  await watcher.tick();
+  assert.equal(stops.length, 1);
+  assert.equal(stops[0].sessionId, 'large-stop');
+  assert.equal(JSON.parse(readFileSync(offsetsPath, 'utf8'))[file], Buffer.byteLength(full));
+  await watcher.tick();
+  assert.equal(stops.length, 1);
 });
 
 test('offsets persist across watcher instances', async () => {
