@@ -1,5 +1,47 @@
 # Changelog
 
+## 1.21.3 — 2026-12-16
+
+Weekly reset dates written with a comma or a weekday are now read, oversized
+transcript records no longer stall the watcher, and psmux on Windows keeps its
+monitors.
+
+### Reset times
+
+- `resets Nov 26, 8am (Europe/Paris)` and `resets Thu, Nov 26 at 8:00 AM`
+  were not recognised (the second was read as Thursday midnight), so a weekly
+  stop got a ~15-minute fallback instead of the real reset (#68).
+
+### Watcher
+
+- A JSONL record longer than the 10 MiB read window pinned the watcher's
+  offset, and every later record, including limit stops, was missed. It now
+  reads past an oversized record (#70).
+
+### Windows (psmux)
+
+- psmux 3.4.0 read `session:%1` as a window name, so Codex and Antigravity
+  monitors exited on their first check. Pane targets are now resolved to
+  `session:@window.%id` and verified before every pane command (#66, #67).
+
+### herdr
+
+- A project opened through a symlinked path (e.g. `/tmp` → `/private/tmp`)
+  now matches its existing workspace, so revival opens a tab instead of a
+  duplicate workspace (#65).
+
+### Daemon
+
+- On Linux a stale `resumer.lock` whose pid had been recycled as a thread id
+  of another process read as a live resumer, and the daemon waited forever.
+  Thread ids no longer count as live, and are never signalled (#72).
+
+### Antigravity
+
+- `unsnooze doctor` no longer reports "cannot find headless" for the built-in
+  headless backend, and the Homebrew cask's `antigravity` binary counts as
+  the agent in the foreground (#69).
+
 ## 1.21.2 — 2026-11-01
 
 A Codex wake prompt left unsent under a two-row footer is now submitted, and
