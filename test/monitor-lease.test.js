@@ -104,6 +104,77 @@ test('no leaseId at all: the grace is not armed (nothing to wait for)', async ()
   assert.ok(true, 'a monitor with no lease to watch exits on pane death as before');
 });
 
+// #55: a session the user detached from (or whose terminal closed) keeps the
+// agent running out of sight. Say so once per edge; never change behaviour.
+function detachHarness({ pane, clients, leaseId = 'lease-d', withLease = true, session = 'unsnooze' }) {
+  if (withLease) writeLease({ leaseId, mux: 'tmux', paneOwner: null, pane, agent: 'claude', pid: process.pid });
+  const notes = [];
+  let i = 0;
+  const mux = {
+    ...fakeMux(),
+    clientTtys: async () => {
+      const n = clients[Math.min(i++, clients.length - 1)];
+      return Array.from({ length: n }, (_, k) => ({ tty: `/dev/ttys00${k}`, termname: 'xterm' }));
+    },
+    sessionForPane: async () => session,
+  };
+  const monitor = createMonitor({
+    muxName: 'tmux', paneOwner: null, pane, leaseId: withLease ? leaseId : null, cwd: '/tmp',
+    mux, spawner: () => process.pid, versionSkewed: () => false, scrapeInterval: 0,
+    notifier: (title, body, opts) => notes.push({ title, body, opts }),
+  });
+  return { monitor, notes };
+}
+
+async function ticks(monitor, n) {
+  for (let k = 0; k < n; k++) await monitor._tick();
+}
+
+test('attached → detached for two ticks sends one low-priority notice with the attach hint', async () => {
+  const { monitor, notes } = detachHarness({ pane: '%20', clients: [1, 1, 0, 0, 0, 0] });
+  await ticks(monitor, 6);
+  assert.equal(notes.length, 1, 'one notice per edge, not one per tick');
+  assert.match(notes[0].body, /claude still running detached in unsnooze — attach: tmux attach -t unsnooze/);
+  assert.equal(notes[0].opts.priority, 2);
+  assert.equal(monitor._running, true, 'visibility only: the monitor keeps watching');
+});
+
+test('a single zero-client tick (re-attach, session switch) is not a detach', async () => {
+  const { monitor, notes } = detachHarness({ pane: '%21', clients: [1, 0, 1, 0, 1] });
+  await ticks(monitor, 5);
+  assert.equal(notes.length, 0);
+});
+
+test('a session nobody ever attached to (a revive) never fires', async () => {
+  const { monitor, notes } = detachHarness({ pane: '%22', clients: [0, 0, 0, 0] });
+  await ticks(monitor, 4);
+  assert.equal(notes.length, 0);
+});
+
+test('re-attaching re-arms the notice for the next detach', async () => {
+  const { monitor, notes } = detachHarness({ pane: '%23', clients: [1, 0, 0, 0, 2, 0, 0] });
+  await ticks(monitor, 7);
+  assert.equal(notes.length, 2);
+});
+
+test('no lease → no notice: an idle shell must not be announced as a running agent', async () => {
+  const { monitor, notes } = detachHarness({ pane: '%24', clients: [1, 0, 0, 0], withLease: false });
+  await ticks(monitor, 4);
+  assert.equal(notes.length, 0);
+});
+
+test('a backend that cannot count clients is left alone', async () => {
+  writeLease({ leaseId: 'lease-z', mux: 'tmux', paneOwner: null, pane: '%25', agent: 'claude', pid: process.pid });
+  const notes = [];
+  const monitor = createMonitor({
+    muxName: 'tmux', paneOwner: null, pane: '%25', leaseId: 'lease-z', cwd: '/tmp',
+    mux: fakeMux(), spawner: () => process.pid, versionSkewed: () => false, scrapeInterval: 0,
+    notifier: (...args) => notes.push(args),
+  });
+  await ticks(monitor, 4);
+  assert.equal(notes.length, 0);
+});
+
 // Unix-only: it drives sh shims and PATH semantics. Run in-process rather than
 // through the bin, because "this host cannot report a birth time" has no single
 // external cause to fake — darwin loses it when `ps` fails, linux reads

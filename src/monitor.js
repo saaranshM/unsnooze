@@ -30,6 +30,7 @@ import { spawnResumerIfNeeded, spawnDetached, monitorSpawnArgs, UNSNOOZE_BIN } f
 import { restartOnVersionSkew, hasVersionSkew, PKG_VERSION } from './update-check.js';
 import { makeLogger } from './logger.js';
 import { addressHash, readLease } from './lease.js';
+import { attachHint } from './multiplexers/session-name.js';
 import { claudeRecordEnv, hasClaudeParentUsageAfter } from './sessions.js';
 
 const log = makeLogger('monitor');
@@ -82,6 +83,12 @@ export function createMonitor({
   let running = true;
   let firstTick = true;           // §6: don't inherit a previous session's banner
   let leaseSeen = false;          // F4: enforce lease-gone exit only after first sighting
+  // Detach notice (#55): a client was attached at some point, and how many
+  // consecutive ticks have seen none since. A revived session nobody ever
+  // attached to never fires; one notice per attached → detached edge.
+  let everAttached = false;
+  let zeroClientTicks = 0;
+  let detachNotified = false;
 
   function markerPath() {
     return join(EVENTS_DIR, `${addressHash({ mux: muxName, paneOwner, pane })}.json`);
@@ -259,6 +266,40 @@ export function createMonitor({
     log(`pane ${pane}: overload retry message sent`);
   }
 
+  // Visibility only: says the agent is still running where no terminal shows
+  // it. Never changes what the monitor or the resumer does next. Needs a
+  // backend that can count clients (tmux / psmux) and a lease that proves the
+  // agent is alive — without one, a pane outliving its agent would be
+  // announced as a "running" agent that is really the user's idle shell.
+  async function checkDetached() {
+    if (typeof mux.clientTtys !== 'function' || !leaseId || !leaseSeen) return;
+    let clients;
+    try { clients = await mux.clientTtys(pane); } catch { return; }
+    if (!Array.isArray(clients)) return;
+    if (clients.length > 0) {
+      everAttached = true;
+      zeroClientTicks = 0;
+      detachNotified = false;
+      return;
+    }
+    if (!everAttached || detachNotified) return;
+    // Two ticks in a row: a client re-attaching or switching sessions passes
+    // through zero for an instant, and so does a flaky list-clients.
+    zeroClientTicks += 1;
+    if (zeroClientTicks < 2) return;
+    detachNotified = true;
+    let session = null;
+    try { session = await mux.sessionForPane?.(pane); } catch { session = null; }
+    const hint = attachHint(muxName, session);
+    const where = session ? ` in ${session}` : '';
+    log(`pane ${pane}: last client detached — ${agent.id} still running${where}`);
+    try {
+      notifier('unsnooze: running detached',
+        `${agent.id} still running detached${where}${hint ? ` — attach: ${hint}` : ''}`,
+        { context: notifyCtx, priority: 2 });
+    } catch { /* a notice must never break the monitor */ }
+  }
+
   async function tick() {
     if (!(await mux.paneAlive(pane))) {
       log(`pane ${pane}: gone — monitor exiting (record persists for resumer)`);
@@ -293,6 +334,8 @@ export function createMonitor({
         return;
       }
     }
+
+    await checkDetached();
 
     // A monitor is spawned once per pane and lives as long as the agent, so it
     // routinely outlives an `npm i -g unsnooze`: the package on disk changes,
