@@ -15,6 +15,7 @@ import { planFor } from './resumer.js';
 import { queueList } from './prompt-queue.js';
 import {
   shouldUseTui, formatStatusTui, formatSessionsTui, formatPreviewTui, logoBlock,
+  sessionFlag, clientCount,
 } from './tui.js';
 import { shouldUseDashboard } from './dashboard/gate.js';
 
@@ -429,12 +430,12 @@ export async function cmdSessions() {
   }
   console.log(`unsnooze: ${owned.length} mux session(s)\n`);
   for (const s of owned) {
-    const flag = s.exited ? 'EXITED' : 'live';
+    const flag = sessionFlag(s);
     const panes = s.panes.length ? s.panes.join(', ') : '(none)';
-    console.log(`  [${flag.padEnd(6)}] ${s.mux}  ${s.name}  panes: ${panes}`);
-    if (s.attach) console.log(`              attach: ${s.attach}`);
+    console.log(`  [${flag.padEnd(8)}] ${s.mux}  ${s.name}  panes: ${panes}  clients: ${clientCount(s)}`);
+    if (s.attach) console.log(`                attach: ${s.attach}`);
     for (const r of s.records) {
-      console.log(`              · ${r.status} ${(r.agent || '?').padEnd(6)} ${r.cwd || '?'} pane ${r.pane ?? '-'}`);
+      console.log(`                · ${r.status} ${(r.agent || '?').padEnd(6)} ${r.cwd || '?'} pane ${r.pane ?? '-'}`);
     }
   }
   return 0;

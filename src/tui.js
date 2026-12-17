@@ -303,6 +303,19 @@ export function formatUsageTui(report, {
   return lines.join(String.fromCharCode(10));
 }
 
+// live / DETACHED / EXITED. DETACHED is a live session with panes and no
+// attached client: the agent keeps running where no terminal shows it (#55).
+export function sessionFlag(s) {
+  if (s.exited) return 'EXITED';
+  return s.detached ? 'DETACHED' : 'live';
+}
+
+// Attached-client count; `?` where the backend cannot say (zellij, herdr,
+// headless), which is never the same as zero.
+export function clientCount(s) {
+  return Number.isInteger(s.attached) ? String(s.attached) : '?';
+}
+
 export function formatSessionsTui(owned, { color = true } = {}) {
   const c = makeColors(color);
   const lines = [logoBlock('sessions', { color, subtitle: `${owned.length} mux session(s)` }), ''];
@@ -311,11 +324,12 @@ export function formatSessionsTui(owned, { color = true } = {}) {
     return lines.join(String.fromCharCode(10));
   }
   const rows = owned.map(s => {
-    const flag = s.exited ? c.muted('EXITED') : c.green('live');
+    const label = sessionFlag(s);
+    const flag = s.exited ? c.muted(label) : s.detached ? c.yellow(label) : c.green(label);
     const panes = s.panes.length ? s.panes.join(', ') : '(none)';
-    return [flag, s.mux, s.name, panes, s.attach || '—'];
+    return [flag, s.mux, s.name, panes, clientCount(s), s.attach || '—'];
   });
-  lines.push(makeTable(['state', 'mux', 'name', 'panes', 'attach'], rows, { color }));
+  lines.push(makeTable(['state', 'mux', 'name', 'panes', 'clients', 'attach'], rows, { color }));
   for (const s of owned) {
     if (!s.records?.length) continue;
     lines.push('');

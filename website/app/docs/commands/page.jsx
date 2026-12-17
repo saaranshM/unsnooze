@@ -53,7 +53,8 @@ Usage:
   unsnooze resume-now [id|--all]   resume stopped session(s) immediately
   unsnooze cancel [id|--all]       stop tracking session(s)
   unsnooze message <id|--all> <t>  set a per-session wake message (--clear to reset)
-  unsnooze sessions                list unsnooze-owned mux sessions + panes
+  unsnooze sessions                list unsnooze-owned mux sessions, panes +
+                                   attached clients (DETACHED = no client)
   unsnooze reap [--dry-run|--yes]  close terminal-record panes / empty sessions
                                    (default: dry-run; pass --yes to apply)
   unsnooze doctor [--fix]          check install health; find (and with --fix

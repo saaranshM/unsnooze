@@ -807,3 +807,32 @@ test('factory prefers ambient tmux/zellij over cmux, but resolves cmux when only
   factory = createMultiplexerFactory({ backends, getSetting: () => 'cmux', env: {} });
   assert.equal(factory.getMultiplexer().name, 'cmux');
 });
+
+// #55: `unsnooze sessions` shows whether anyone is looking at a session. The
+// attached-client count rides on the one list-sessions call already made.
+test('tmux listSessions reports the attached-client count in the same call', async () => {
+  const spawner = fakeSpawner(() => 'unsnooze\t0\nunsnooze-2\t2\nmain\t1\n');
+  const rows = await createTmux({ spawner, env: {} }).listSessions();
+  assert.deepEqual(rows, [
+    { name: 'unsnooze', exited: false, attached: 0 },
+    { name: 'unsnooze-2', exited: false, attached: 2 },
+    { name: 'main', exited: false, attached: 1 },
+  ]);
+  assert.equal(spawner.calls.length, 1, 'no extra round-trips per session');
+  assert.deepEqual(spawner.calls[0].args, ['list-sessions', '-F', '#{session_name}\t#{session_attached}']);
+});
+
+test('psmux listSessions parses CRLF rows, and a blank count reads as unknown, not zero', async () => {
+  const spawner = fakeSpawner(() => 'unsnooze\t1\r\nunsnooze-2\t\r\nold\r\n');
+  const rows = await createAnyTmux({ spawner, env: {}, platform: 'win32' }).listSessions();
+  assert.deepEqual(rows, [
+    { name: 'unsnooze', exited: false, attached: 1 },
+    { name: 'unsnooze-2', exited: false, attached: null },
+    { name: 'old', exited: false, attached: null },
+  ]);
+});
+
+test('tmux listSessions is empty when no server is running', async () => {
+  const spawner = fakeSpawner(() => { throw new Error('no server running'); });
+  assert.deepEqual(await createTmux({ spawner, env: {} }).listSessions(), []);
+});

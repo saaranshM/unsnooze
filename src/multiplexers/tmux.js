@@ -270,9 +270,16 @@ export function createTmux({ spawner = defaultSpawner, env = process.env, platfo
 
     async listSessions() {
       try {
-        const out = await run('list-sessions', '-F', '#{session_name}');
+        // One call carries the attached-client count too. A tmux (or psmux)
+        // that leaves the field blank or non-numeric reports `attached: null`
+        // — unknown, never a false "detached".
+        const out = await run('list-sessions', '-F', '#{session_name}\t#{session_attached}');
         return out.split(/\r?\n/).map(line => line.trim()).filter(Boolean)
-          .map(name => ({ name, exited: false }));
+          .map(line => {
+            const [name, count = ''] = line.split('\t');
+            const attached = /^[0-9]+$/.test(count.trim()) ? Number(count.trim()) : null;
+            return { name, exited: false, attached };
+          });
       } catch {
         return [];
       }
