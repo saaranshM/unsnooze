@@ -107,6 +107,21 @@ test('verifyPromptEntry: pane unreadable (window closed) counts as delivered-unv
   assert.equal(verified.lastError, null);
 });
 
+test('dispatchPromptEntry: herdr-core gets its server socket as pane owner, never the session name', async () => {
+  resetState();
+  const entry = addEntry();
+  const socket = '/Users/me/.local/state/herdr-core/default/default.sock';
+  let spec = null;
+  const mux = idleMux({
+    name: 'hc',
+    owner: socket,
+    newWindow: async (session, cwd, launchSpec) => { spec = launchSpec; return { pane: 't2a', paneOwner: socket, session: 't2a' }; },
+  });
+  const updated = await dispatchPromptEntry(entry, { mux, now: Date.now() });
+  assert.equal(spec.env.UNSNOOZE_PANE_OWNER, socket);
+  assert.equal(updated.muxSession, 't2a');
+});
+
 test('dispatchPromptEntry: fresh pane shows a parseable limit banner → pending, notBefore = parsed reset epoch', async () => {
   resetState();
   const entry = addEntry();

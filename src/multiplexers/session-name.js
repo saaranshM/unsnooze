@@ -58,6 +58,8 @@ export function attachHint(muxName, sessionName) {
   // name. Its output lives in ~/.unsnooze/headless/<session>.log instead.
   if (muxName === 'headless') return null;
   if (muxName === 'herdr') return `herdr session attach ${sessionName}`;
+  // herdr-core: the "session" recorded for a tab is its terminal address.
+  if (muxName === 'hc') return `hc attach ${sessionName}`;
   if (muxName === 'zellij') return `zellij attach ${sessionName}`;
   return `tmux attach -t ${sessionName}`;
 }

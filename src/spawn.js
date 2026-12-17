@@ -22,11 +22,19 @@ export const UNSNOOZE_BIN = join(dirname(dirname(fileURLToPath(import.meta.url))
 // that started it must carry neither, because every revival it launches
 // inherits its environment. User configuration — CLAUDE_CONFIG_DIR,
 // CLAUDE_CODE_USE_BEDROCK, CLAUDE_CODE_GIT_BASH_PATH, TMUX — is kept.
+//
+// A herdr-core tab exports the third group to everything it runs. They name
+// that one tab, not the user: a daemon carrying them would auto-detect 'hc'
+// for every stop it learns from a transcript and revive them in background
+// terminals no Herdr window shows. HC_SOCKET and HC_SESSION are hc's own
+// server selection, which the user sets (a tab does not), so they are kept.
+export const TERMINAL_ENV = ['HC_TERMINAL_ID', 'HC_TERMINAL_SOCKET', 'HC_SCOPE'];
 const SESSION_ENV = new Set([
   'CLAUDECODE', 'CLAUDE_CODE_ENTRYPOINT', 'CLAUDE_CODE_CHILD_SESSION', 'CLAUDE_CODE_SSE_PORT',
   'CLAUDE_CODE_SESSION_ID', 'CLAUDE_SESSION_ID', 'CLAUDE_PROJECT_DIR', 'CLAUDE_ENV_FILE',
   'UNSNOOZE_ACTIVE', 'UNSNOOZE_MUX', 'UNSNOOZE_PANE', 'UNSNOOZE_PANE_OWNER', 'UNSNOOZE_LEASE_ID',
   'UNSNOOZE_CWD',
+  ...TERMINAL_ENV,
 ]);
 
 // Windows environment names are case-insensitive, and a copied process.env
@@ -37,6 +45,16 @@ export function standaloneEnv(env = process.env) {
     if (!SESSION_ENV.has(key.toUpperCase())) out[key] = value;
   }
   return out;
+}
+
+// For a daemon run by hand from a herdr-core tab, which no standaloneEnv()
+// stood between: forget the tab in place, so detection in this process (and
+// the environment of everything it spawns) never sees it.
+export function forgetTerminalEnv(env = process.env) {
+  for (const key of Object.keys(env)) {
+    if (TERMINAL_ENV.includes(key.toUpperCase())) delete env[key];
+  }
+  return env;
 }
 
 // spawnDetached's options, apart so they can be tested without a child.

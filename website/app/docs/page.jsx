@@ -45,7 +45,7 @@ export default function DocsPage() {
               <h2>Getting started</h2>
               <p>You need <strong>Node ≥ 20.12</strong>, on <strong>macOS, Linux or Windows</strong>.
                 A multiplexer — <strong>tmux ≥ 3.2</strong>, <strong>Zellij</strong>,{' '}
-                <strong>herdr</strong> or <strong>cmux</strong> — gives you pane-level watching;
+                <strong>herdr</strong>, <strong>herdr-core</strong> or <strong>cmux</strong> — gives you pane-level watching;
                 without one unsnooze runs headless and still catches and resumes stops.</p>
               <Shell title="install">{`$ npm install -g unsnooze
 $ unsnooze setup`}</Shell>
@@ -84,26 +84,28 @@ unsnooze doctor: all clear — install is healthy.
 
             <section className="doc-sec" id="terminals">
               <h2>Supported terminals</h2>
-              <p>unsnooze drives four terminal multiplexers — and works without one. Pick one
-                explicitly with <C>unsnooze config set multiplexer tmux|zellij|herdr|cmux|headless</C>.
+              <p>unsnooze drives five terminal multiplexers — and works without one. Pick one
+                explicitly with <C>unsnooze config set multiplexer tmux|zellij|herdr|hc|cmux|headless</C>.
                 On <C>auto</C> it uses the multiplexer you are currently inside; failing that,
-                whichever of tmux, Zellij or herdr is installed (tmux breaks ties — cmux only when
-                you are inside it or pin it); failing that, <C>headless</C>.</p>
+                whichever of tmux, Zellij or herdr is installed (tmux breaks ties — herdr-core and
+                cmux only when you are inside them or pin them); failing that, <C>headless</C>.
+                herdr-core is the terminal server behind the Herdr app, driven through its{' '}
+                <C>hc</C> command; the older <C>herdr</C> multiplexer is a separate backend.</p>
               <div className="doc-table-scroll">
                 <table className="doc-table">
                   <thead><tr>
                     <th>&nbsp;</th><th>tmux ≥ 3.2</th><th>Zellij</th>
-                    <th>herdr ≥ 0.8</th><th>cmux</th><th>headless</th>
+                    <th>herdr ≥ 0.8</th><th>herdr-core (<C>hc</C>)</th><th>cmux</th><th>headless</th>
                   </tr></thead>
                   <tbody>
-                    <tr><td>Detect a limit stop</td><td>pane + hook + transcript</td><td>pane + hook + transcript</td><td>pane + hook + transcript</td><td>pane + hook + transcript</td><td>hook + transcript</td></tr>
-                    <tr><td>Resume a live session in place</td><td>✅</td><td>✅</td><td>✅</td><td>✅</td><td>—</td></tr>
-                    <tr><td>Answer Claude's limit menu</td><td>✅</td><td>✅</td><td>✅</td><td>✅</td><td>—</td></tr>
-                    <tr><td>Revive a session whose pane died</td><td>✅</td><td>✅</td><td>✅ <sup>1</sup></td><td>✅ <sup>2</sup></td><td>✅ <sup>3</sup></td></tr>
-                    <tr><td>Wrap a bare <C>claude</C> into a managed session</td><td>✅</td><td>✅</td><td>✅</td><td>—</td><td>n/a <sup>4</sup></td></tr>
-                    <tr><td><C>unsnooze reap</C> idle sessions</td><td>✅</td><td>✅</td><td>✅</td><td>—</td><td>—</td></tr>
-                    <tr><td><C>attach:</C> hint in <C>unsnooze status</C></td><td>✅</td><td>✅</td><td>✅</td><td>—</td><td>—</td></tr>
-                    <tr><td>OSC notifications to your terminal</td><td>✅</td><td>—</td><td>—</td><td>—</td><td>—</td></tr>
+                    <tr><td>Detect a limit stop</td><td>pane + hook + transcript</td><td>pane + hook + transcript</td><td>pane + hook + transcript</td><td>pane + hook + transcript</td><td>pane + hook + transcript</td><td>hook + transcript</td></tr>
+                    <tr><td>Resume a live session in place</td><td>✅</td><td>✅</td><td>✅</td><td>✅</td><td>✅</td><td>—</td></tr>
+                    <tr><td>Answer Claude's limit menu</td><td>✅</td><td>✅</td><td>✅</td><td>✅</td><td>✅</td><td>—</td></tr>
+                    <tr><td>Revive a session whose pane died</td><td>✅</td><td>✅</td><td>✅ <sup>1</sup></td><td>✅ <sup>2</sup></td><td>✅ <sup>3</sup></td><td>✅ <sup>4</sup></td></tr>
+                    <tr><td>Wrap a bare <C>claude</C> into a managed session</td><td>✅</td><td>✅</td><td>✅</td><td>—</td><td>—</td><td>n/a <sup>5</sup></td></tr>
+                    <tr><td><C>unsnooze reap</C> idle sessions</td><td>✅</td><td>✅</td><td>✅</td><td>—</td><td>—</td><td>—</td></tr>
+                    <tr><td><C>attach:</C> hint in <C>unsnooze status</C></td><td>✅</td><td>✅</td><td>✅</td><td>✅</td><td>—</td><td>—</td></tr>
+                    <tr><td>OSC notifications to your terminal</td><td>✅</td><td>—</td><td>—</td><td>—</td><td>—</td><td>—</td></tr>
                   </tbody>
                 </table>
               </div>
@@ -113,6 +115,10 @@ unsnooze doctor: all clear — install is healthy.
                   session name (<C>unsnooze-2</C>), never by restarting the stopped one, since
                   herdr restores saved agent panes itself and a revival on top would resume the
                   same conversation twice.</li>
+                <li>As a new terminal on the same herdr-core server, reachable with{' '}
+                  <C>hc attach &lt;terminal&gt;</C> (the <C>attach:</C> hint names it). A
+                  conversation still open in a tab — found by its Claude session id, even when the
+                  stop was recorded with no pane — is resumed in that tab instead.</li>
                 <li>Into a fresh workspace; cmux has no joinable named-session model.</li>
                 <li>As a detached process. Its output goes to{' '}
                   <C>~/.unsnooze/headless/&lt;session&gt;.log</C>, since there is no scrollback to

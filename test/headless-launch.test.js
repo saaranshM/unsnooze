@@ -39,7 +39,7 @@ function run(extraEnv = {}, args = ['_run', 'claude', 'hey']) {
       PATH: EMPTY_PATH,
       UNSNOOZE_STATE_DIR: join(DIR, 'state'),
       UNSNOOZE_CLAUDE_BIN: '/bin/echo',
-      TMUX: '', ZELLIJ: '', HERDR_ENV: '', CMUX_SOCKET_PATH: '', UNSNOOZE_ACTIVE: '',
+      TMUX: '', ZELLIJ: '', HERDR_ENV: '', HC_TERMINAL_ID: '', CMUX_SOCKET_PATH: '', UNSNOOZE_ACTIVE: '',
       ...extraEnv,
     },
   });

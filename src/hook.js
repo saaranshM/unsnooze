@@ -17,11 +17,11 @@ import { upsertSession } from './state.js';
 import { latestRateLimitFromTranscript } from './watchers/claude.js';
 import { getMultiplexer } from './multiplexer.js';
 import { tmuxPaneFromEnv } from './multiplexers/tmux.js';
-import { spawnResumerIfNeeded, ensureDaemon } from './spawn.js';
+import { spawnResumerIfNeeded, ensureDaemon, TERMINAL_ENV } from './spawn.js';
 import { makeLogger } from './logger.js';
 import { addressHash } from './lease.js';
 import { prepareCalibrationSample, applyCalibrationToState } from './usage.js';
-import { claudeRecordEnv } from './sessions.js';
+import { claudeRecordEnv, heldByRemoteControl } from './sessions.js';
 
 const log = makeLogger('hook');
 
@@ -42,18 +42,54 @@ function classify(payload, raw) {
   return 'unknown';
 }
 
+// A herdr-core tab's HC_TERMINAL_ID is inherited by everything started from
+// it: `code .`, or a terminal app opened from the tab, hands it to a Claude
+// running somewhere else entirely. Recorded as is, the reset would type into
+// whatever claude that tab runs. So the tab counts only when its program is an
+// ancestor of this hook (and so of the Claude that ran it); otherwise the stop
+// is recorded as if the variables were never there.
+export function confirmTerminalPane(context, env = process.env, payload = {}, {
+  mux = null, pid = process.pid,
+} = {}) {
+  if (context.muxName !== 'hc' || !context.pane) return context;
+  mux ??= getMultiplexer('hc', { owner: context.paneOwner });
+  if (typeof mux.runsProcess !== 'function' || mux.runsProcess(context.pane, pid)) return context;
+  const rest = { ...env };
+  for (const key of TERMINAL_ENV) delete rest[key];
+  if (rest.UNSNOOZE_MUX === 'hc') {
+    for (const key of ['UNSNOOZE_MUX', 'UNSNOOZE_PANE', 'UNSNOOZE_PANE_OWNER']) delete rest[key];
+  }
+  log(`StopFailure: herdr-core terminal ${context.pane} does not run this agent (an inherited variable) — not recording it as the pane`);
+  return hookContext(rest, payload);
+}
+
 export function hookContext(env = process.env, payload = {}) {
   const managedMux = env.UNSNOOZE_MUX;
-  const muxName = managedMux || (env.HERDR_PANE_ID ? 'herdr' : env.ZELLIJ_PANE_ID ? 'zellij' : 'tmux');
+  // A herdr-core tab (HC_TERMINAL_ID) only when no tmux runs inside it: a tmux
+  // started from a tab inherits the variable, and the tmux pane is the agent's.
+  const muxName = managedMux || (env.HERDR_PANE_ID ? 'herdr' : env.ZELLIJ_PANE_ID ? 'zellij'
+    : env.HC_TERMINAL_ID && !env.TMUX ? 'hc' : 'tmux');
   const pane = managedMux
     ? (env.UNSNOOZE_PANE || null)
     : (muxName === 'herdr' ? env.HERDR_PANE_ID
-      : muxName === 'zellij' ? env.ZELLIJ_PANE_ID : tmuxPaneFromEnv(env) || payload.tmux_pane) || null;
+      : muxName === 'zellij' ? env.ZELLIJ_PANE_ID
+        : muxName === 'hc' ? env.HC_TERMINAL_ID : tmuxPaneFromEnv(env) || payload.tmux_pane) || null;
   const paneOwner = muxName === 'herdr'
     ? (managedMux ? env.UNSNOOZE_PANE_OWNER : (env.HERDR_SESSION || 'default'))
     : muxName === 'zellij'
       ? (managedMux ? env.UNSNOOZE_PANE_OWNER : env.ZELLIJ_SESSION_NAME) || null
-      : null;
+      : muxName === 'hc'
+        ? (managedMux ? env.UNSNOOZE_PANE_OWNER : env.HC_TERMINAL_SOCKET) || null
+        : null;
+  // A Claude driven by another program (`claude rc`, `claude -p`, the SDK:
+  // entrypoint "sdk-cli") draws nothing in the pane it inherited — that screen
+  // is its parent's, and a wake message typed there would drive the parent
+  // instead. unsnooze's own headless revival runs without a TTY too, so it is
+  // "sdk-cli" as well; its pane is the handle on the process unsnooze launched.
+  const entrypoint = env.CLAUDE_CODE_ENTRYPOINT;
+  if (entrypoint && entrypoint !== 'cli' && managedMux !== 'headless') {
+    return { muxName, pane: null, paneOwner: null };
+  }
   return { muxName, pane, paneOwner };
 }
 
@@ -79,7 +115,7 @@ export async function runHook(rest = [], { ensureDaemonFn = ensureDaemon } = {})
       return 0;
     }
 
-    const { muxName, pane: rawPane, paneOwner } = hookContext(process.env, payload);
+    const { muxName, pane: rawPane, paneOwner } = confirmTerminalPane(hookContext(process.env, payload), process.env, payload);
     const leaseId = process.env.UNSNOOZE_LEASE_ID || null;
     const mux = getMultiplexer(muxName, { owner: paneOwner });
     // Same guard as the launcher: a pane we cannot prove we are addressing on
@@ -108,6 +144,10 @@ export async function runHook(rest = [], { ensureDaemonFn = ensureDaemon } = {})
     const cwd = payload.cwd || process.cwd();
     const detectedAt = Date.now();
     const sessionId = payload.session_id || agent.latestSessionId?.(cwd, detectedAt) || null;
+    if (agent.id === 'claude' && heldByRemoteControl(sessionId)) {
+      log(`StopFailure: session=${sessionId} is hosted by Remote Control (claude rc), which resumes it — not recorded`);
+      return 0;
+    }
 
     // Prefer the dated transcript entry over an undated pane scrape when the
     // agent keeps transcripts (claude). Yields both banner text and bannerAt.

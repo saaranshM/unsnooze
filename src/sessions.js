@@ -4,9 +4,11 @@
 // size before waking it (contextGuard). Rate-limit banner reads live in
 // watchers/claude.js (latestRateLimitFromTranscript).
 
-import { readdirSync, statSync, openSync, readSync, closeSync } from 'node:fs';
+import { readdirSync, readFileSync, statSync, openSync, readSync, closeSync } from 'node:fs';
 import { join } from 'node:path';
 import { CLAUDE_DIR } from './config.js';
+import { pidAlive } from './spawn.js';
+import { processBirth } from './lease.js';
 
 // Claude Code maps a cwd to a project dir by replacing every '/' and '.' with '-'.
 export function dashCwd(cwd) {
@@ -55,6 +57,80 @@ export function latestSessionId(cwd, aroundTs = null) {
 // makes them ordinary filenames. Returns null for anything else, which every
 // caller already reports as "no transcript".
 const SAFE_SESSION_ID_RE = /^[A-Za-z0-9._-]{1,128}$/;
+
+// Claude's own registry of its running processes: one <pid>.json per process,
+// naming the conversation it has open. A record can outlive its process.
+const REGISTRY_DIR = join(CLAUDE_DIR, 'sessions');
+
+// The registry of the Claude a record came from: a sandboxed or second
+// install keeps its own (rec.env.CLAUDE_CONFIG_DIR), not this process's.
+export function registryDir(claudeConfigDir = null) {
+  return claudeConfigDir ? join(claudeConfigDir, 'sessions') : REGISTRY_DIR;
+}
+
+// Whether the live process at record.pid is the one the record was written
+// by, as lease.js checks a lease: a recycled pid has a later start. Claude
+// writes procStart as `ps -o lstart` in UTC on macOS; it is compared as a
+// time when both sides read as one, exactly when both are raw counters
+// (Linux starttime), and trusted when this host cannot tell (no procStart,
+// no birth time, or forms that do not compare).
+export function sameRegistryProcess(record, birthOf = processBirth) {
+  if (record?.procStart == null) return true;
+  const birth = birthOf(record.pid);
+  if (birth == null) return true;
+  const recorded = String(record.procStart).trim();
+  const actual = String(birth).trim();
+  if (recorded === actual) return true;
+  const counters = [recorded, actual].filter(v => /^\d+$/.test(v)).length;
+  if (counters === 2) return false;
+  if (counters === 1) return true;
+  const recordedAt = Date.parse(`${recorded} UTC`);
+  const actualAt = Date.parse(actual);   // lstart is local time
+  if (!Number.isFinite(recordedAt) || !Number.isFinite(actualAt)) return true;
+  return Math.abs(recordedAt - actualAt) < 1000;
+}
+
+function registryRecords(sessionId, dir) {
+  if (!sessionId) return [];
+  let names;
+  try { names = readdirSync(dir); } catch { return []; }
+  const records = [];
+  for (const name of names) {
+    if (!name.endsWith('.json')) continue;
+    let record;
+    try { record = JSON.parse(readFileSync(join(dir, name), 'utf8')); } catch { continue; }
+    if (record?.sessionId === sessionId && Number.isInteger(record.pid)) records.push(record);
+  }
+  return records;
+}
+
+// The Claude Code processes drawing this conversation in a terminal. This is
+// how a multiplexer that cannot see agent session ids itself (herdr-core) finds
+// the terminal a conversation is open in. Only the terminal UI counts
+// (entrypoint "cli", or no entrypoint from a Claude older than the field): a
+// Claude driven by another program (`claude rc`, the SDK: "sdk-cli") has no
+// screen to type into, and its terminal belongs to that program. Liveness is
+// the caller's business.
+export function claudeTerminalPids(sessionId, dir = REGISTRY_DIR) {
+  return registryRecords(sessionId, dir)
+    .filter(record => record.entrypoint === undefined || record.entrypoint === 'cli')
+    .map(record => record.pid);
+}
+
+// Whether `claude rc` (Remote Control) is hosting this conversation. rc runs
+// each session as a long-lived SDK child that it alone drives and that waits
+// out a limit stop, so reopening the conversation elsewhere would make a second
+// live copy of it. Such a child is the record with a bridgeSessionId that is
+// not the terminal UI: a TUI with /remote-control switched on has a bridge id
+// too, but it is still the terminal's to resume. `claude -p` and unsnooze's own
+// headless revival are "sdk-cli" without a bridge, held by nothing once they stop.
+// The pid must still be that process: a record left by a crashed rc names a
+// pid the system may since have handed to something else.
+export function heldByRemoteControl(sessionId, dir = REGISTRY_DIR, isAlive = pidAlive, birthOf = processBirth) {
+  return registryRecords(sessionId, dir).some(record => record.bridgeSessionId
+    && record.entrypoint !== undefined && record.entrypoint !== 'cli' && isAlive(record.pid)
+    && sameRegistryProcess(record, birthOf));
+}
 
 export function transcriptPath(cwd, sessionId, { claudeDir = CLAUDE_DIR } = {}) {
   const id = String(sessionId ?? '');

@@ -1555,6 +1555,7 @@ test('awaitReadyAndSend: capturePane throwing keeps polling instead of crashing'
 function herdrFake({ matches, text = '❯ \n', cmd = 'node', stamp = undefined }) {
   const calls = { sent: [], windows: 0 };
   const mux = {
+    name: 'herdr',
     calls,
     findSessionPanes: async () => matches,
     bind() { return mux; },
@@ -1682,4 +1683,140 @@ test('herdr: a pane herdr reports as working is deferred even if the screen look
   assert.equal(await dispatchOne(rec, { mux }), 'busy');
   assert.equal(mux.calls.sent.length, 0);
   assert.equal(mux.calls.windows, 0);
+});
+
+// --- herdr-core (hc): same existing-pane recovery, different backend ---
+
+const HC_SOCKET = '/Users/me/.local/state/herdr-core/default/default.sock';
+
+function hcFake({ matches, text = '❯ \n', cmd = 'claude' }) {
+  const mux = herdrFake({ matches, text, cmd });
+  mux.name = 'hc';
+  mux.sessionForPane = async pane => pane;   // as the real backend: the terminal is what you attach to
+  return mux;
+}
+
+// The tmux every pre-hc record names: no pane finder, counts new windows.
+function tmuxWithoutPane() {
+  const calls = { windows: 0 };
+  return {
+    calls,
+    paneAlive: async () => false,
+    newWindow: async () => { calls.windows += 1; return { pane: '%9', paneOwner: null }; },
+  };
+}
+
+test('hc: a stop recorded without a pane is resumed in the herdr-core tab holding it', async () => {
+  // What the hook recorded before unsnooze knew herdr-core: the default
+  // backend's name and no pane. The conversation is still open in a tab.
+  const rec = seed({ mux: 'tmux', pane: null, paneOwner: null, muxSession: null, origin: 'cli' });
+  const tmux = tmuxWithoutPane();
+  const hc = hcFake({ matches: [{ pane: 't1k', paneOwner: HC_SOCKET, status: 'done', stamp: null }] });
+  assert.equal(await dispatchOne(rec, { mux: tmux, paneFinders: () => [hc] }), 'injected');
+  assert.deepEqual(hc.calls.sent.map(s => s.pane), ['t1k']);
+  assert.equal(tmux.calls.windows, 0, 'no tmux clone of a conversation that is open in a tab');
+  const saved = readState().sessions[rec.key];
+  assert.equal(saved.mux, 'hc');
+  assert.equal(saved.pane, 't1k');
+  assert.equal(saved.paneOwner, HC_SOCKET);
+  assert.equal(saved.muxSession, 't1k', 'attach hints name the terminal, not the server socket');
+});
+
+test('hc: a GUI-app stop is never looked for in terminals', async () => {
+  const rec = seed({ mux: 'tmux', pane: null, paneOwner: null, origin: 'claude-desktop' });
+  let asked = 0;
+  const finders = () => { asked += 1; return []; };
+  await dispatchOne(rec, { mux: tmuxWithoutPane(), paneFinders: finders });
+  assert.equal(asked, 0);
+});
+
+test('hc: a conversation found by two backends is not guessed at', async () => {
+  const rec = seed({ mux: 'tmux', pane: null, paneOwner: null, origin: 'cli' });
+  const herdr = herdrFake({ matches: [{ pane: 'w1:p1', paneOwner: 'default', status: 'idle', stamp: null }] });
+  const hc = hcFake({ matches: [{ pane: 't1k', paneOwner: null, status: 'done', stamp: null }] });
+  assert.equal(await dispatchOne(rec, { mux: tmuxWithoutPane(), paneFinders: () => [herdr, hc], notifier: () => {} }), 'skipped');
+  assert.equal(herdr.calls.sent.length + hc.calls.sent.length, 0);
+  assert.match(readState().sessions[rec.key].lastError, /found 2 herdr\/hc panes/);
+});
+
+test('hc: a reopen tells the new terminal which herdr-core server owns it', async () => {
+  const rec = seed({ mux: 'hc', pane: 't7q', paneOwner: HC_SOCKET, muxSession: 't7q' });
+  const hc = hcFake({ matches: [] });
+  hc.paneAlive = async () => false;
+  let spec = null;
+  hc.newWindow = async (session, cwd, launchSpec) => {
+    spec = launchSpec;
+    return { pane: 't2a', paneOwner: HC_SOCKET, session: 't2a' };
+  };
+  assert.equal(await dispatchOne(rec, { mux: hc }), 'reopen');
+  assert.equal(spec.env.UNSNOOZE_MUX, 'hc');
+  assert.equal(spec.env.UNSNOOZE_PANE_OWNER, HC_SOCKET,
+    'the socket, never the tmux-style revival session name');
+  assert.equal(readState().sessions[rec.key].muxSession, 't2a');
+});
+
+test('hc: preview narrates the tab it would resume in', async () => {
+  const rec = seed({ mux: 'tmux', pane: null, paneOwner: null, origin: 'cli' });
+  const hc = hcFake({ matches: [{ pane: 't1k', paneOwner: HC_SOCKET, status: 'done', stamp: null }] });
+  const plan = await planFor(rec, { mux: tmuxWithoutPane(), paneFinders: () => [hc] });
+  assert.equal(plan.action, 'inject');
+  assert.equal(plan.target.pane, 't1k');
+});
+
+// A finder that cannot answer (an hc with no server, a ps that failed) must
+// not throw away what another finder found, nor block the stop when the
+// others found nothing and it reports no server.
+function failingFinder(name = 'hc') {
+  return { name, findSessionPanes: async () => { throw new Error('exit 1: core busy'); } };
+}
+
+test('hc: one finder failing keeps the pane another finder found', async () => {
+  const rec = seed({ mux: 'tmux', pane: null, paneOwner: null, muxSession: null, origin: 'cli' });
+  const herdr = herdrFake({ matches: [{ pane: 'w1:p4', paneOwner: 'default', status: 'idle', stamp: null }] });
+  const tmux = tmuxWithoutPane();
+  assert.equal(await dispatchOne(rec, { mux: tmux, paneFinders: () => [failingFinder(), herdr] }), 'injected');
+  assert.deepEqual(herdr.calls.sent.map(s => s.pane), ['w1:p4']);
+  assert.equal(tmux.calls.windows, 0);
+  assert.equal(readState().sessions[rec.key].attempts, 0, 'no attempt charged');
+});
+
+test('hc: a failing finder with no match anywhere is still a failed lookup, not a new tab', async () => {
+  const rec = seed({ mux: 'tmux', pane: null, paneOwner: null, muxSession: null, origin: 'cli' });
+  const tmux = tmuxWithoutPane();
+  assert.equal(await dispatchOne(rec, { mux: tmux, paneFinders: () => [failingFinder(), herdrFake({ matches: [] })] }), 'retry');
+  assert.equal(tmux.calls.windows, 0);
+  assert.match(readState().sessions[rec.key].lastError, /existing-pane lookup: exit 1: core busy/);
+});
+
+test('hc: a tab whose server is unknown is neither typed into nor cloned', async () => {
+  const rec = seed({ mux: 'tmux', pane: null, paneOwner: null, muxSession: null, origin: 'cli' });
+  const tmux = tmuxWithoutPane();
+  const hc = hcFake({ matches: [{ pane: 't1k', paneOwner: null, status: 'done', stamp: null }] });
+  assert.equal(await dispatchOne(rec, { mux: tmux, paneFinders: () => [hc], notifier: () => {} }), 'skipped');
+  assert.equal(hc.calls.sent.length + tmux.calls.windows, 0);
+  assert.match(readState().sessions[rec.key].lastError, /server is unknown/);
+  const plan = await planFor(seed({ mux: 'tmux', pane: null, paneOwner: null, origin: 'cli' }),
+    { mux: tmuxWithoutPane(), paneFinders: () => [hc] });
+  assert.equal(plan.action, 'give-up');
+});
+
+test('hc: the lookup reads the registry of the record\'s own Claude config dir', async () => {
+  const rec = seed({ mux: 'tmux', pane: null, paneOwner: null, origin: 'cli', env: { CLAUDE_CONFIG_DIR: '/sandbox/.claude' } });
+  let asked = null;
+  const finder = { name: 'hc', findSessionPanes: async (id, opts) => { asked = opts; return []; } };
+  await planFor(rec, { mux: tmuxWithoutPane(), paneFinders: () => [finder] });
+  assert.equal(asked.claudeDir, '/sandbox/.claude');
+});
+
+test('hc: a recorded tab the conversation does not run in is neither typed into nor cloned', async () => {
+  // Recorded from an inherited HC_TERMINAL_ID: the tab runs an idle claude,
+  // but a different conversation; this one is open somewhere else.
+  const rec = seed({ mux: 'hc', pane: 't1f', paneOwner: HC_SOCKET, muxSession: 't1f', origin: 'cli' });
+  const hc = hcFake({ matches: [], cmd: 'claude' });
+  hc.paneHoldsSession = async () => false;
+  assert.equal(await dispatchOne(rec, { mux: hc, notifier: () => {} }), 'skipped');
+  assert.equal(hc.calls.sent.length + hc.calls.windows, 0);
+  assert.match(readState().sessions[rec.key].lastError, /runs outside hc pane/);
+  const again = seed({ mux: 'hc', pane: 't1f', paneOwner: HC_SOCKET, muxSession: 't1f', origin: 'cli' });
+  assert.equal((await planFor(again, { mux: hc })).action, 'give-up');
 });

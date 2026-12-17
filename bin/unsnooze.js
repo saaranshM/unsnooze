@@ -235,6 +235,9 @@ async function main() {
       const watcherMod = await safeImport('../src/watcher.js');
       const spawnMod = await safeImport('../src/spawn.js');
       if (!resumerMod || !watcherMod || !spawnMod) return 0;
+      // Started by hand from a herdr-core tab: that tab is not where the
+      // stops this daemon finds belong (spawn.js TERMINAL_ENV).
+      spawnMod.forgetTerminalEnv?.();
       const { runResumer } = resumerMod;
       const { createWatcher } = watcherMod;
       const controller = new AbortController();
