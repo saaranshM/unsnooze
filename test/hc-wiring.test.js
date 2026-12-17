@@ -7,6 +7,7 @@ import { createMultiplexerFactory } from '../src/multiplexer.js';
 import { attachHint } from '../src/multiplexers/session-name.js';
 import { MUX_NAMES } from '../src/config.js';
 import { attachHintRemote } from '../src/fleet.js';
+import { standaloneEnv, forgetTerminalEnv } from '../src/spawn.js';
 
 const SOCKET = '/Users/me/.local/state/herdr-core/default/default.sock';
 
@@ -37,6 +38,37 @@ test('a multiplexer started inside a herdr-core tab wins over the tab', () => {
   assert.equal(resolve({ HC_TERMINAL_ID: 't1c', TMUX: '/tmp/tmux-501/default,1,0' }), 'tmux');
   assert.equal(resolve({ HC_TERMINAL_ID: 't1c', ZELLIJ: '0' }), 'zellij');
   assert.equal(resolve({ HC_TERMINAL_ID: 't1c', HERDR_ENV: '1' }), 'herdr');
+});
+
+// A daemon or resumer started from a Herdr tab inherits the tab's variables.
+// Kept, every stop it learned from a transcript would be recorded as hc and
+// revived in a background terminal no Herdr window shows.
+const TAB_ENV = {
+  HC_TERMINAL_ID: 't1f', HC_TERMINAL_SOCKET: SOCKET, HC_SCOPE: 'scope',
+  HC_SOCKET: '/user.sock', HC_SESSION: 'work', PATH: '/bin',
+};
+
+test('a process that outlives a herdr-core tab does not carry the tab', () => {
+  const env = standaloneEnv(TAB_ENV);
+  assert.equal(env.HC_TERMINAL_ID, undefined);
+  assert.equal(env.HC_TERMINAL_SOCKET, undefined);
+  assert.equal(env.HC_SCOPE, undefined);
+  assert.equal(env.HC_SOCKET, '/user.sock', 'hc server selection is user configuration');
+  assert.equal(env.HC_SESSION, 'work');
+  assert.equal(standaloneEnv({ hc_terminal_id: 't1f' }).hc_terminal_id, undefined, 'case-insensitive, as on Windows');
+});
+
+test('the daemon never auto-detects hc from the tab it was started in', () => {
+  assert.equal(resolve(standaloneEnv(TAB_ENV), { installed: { hc: true, tmux: true } }), 'tmux');
+  assert.equal(resolve(standaloneEnv(TAB_ENV), { installed: { hc: true, headless: true } }), 'headless');
+  // Run by hand from the tab: the daemon forgets it in place.
+  const own = { ...TAB_ENV };
+  forgetTerminalEnv(own);
+  assert.deepEqual(Object.keys(own).sort(), ['HC_SESSION', 'HC_SOCKET', 'PATH']);
+  assert.equal(resolve(own, { installed: { hc: true, headless: true } }), 'headless');
+  // A record that names hc still gets it, explicitly.
+  assert.equal(createMultiplexerFactory({ backends: allBackends(), getSetting: () => 'auto', env: own })
+    .getMultiplexer('hc').name, 'hc');
 });
 
 test('an installed hc is never the wrap target outside a herdr-core tab', () => {
