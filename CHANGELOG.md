@@ -1,10 +1,53 @@
 # Changelog
 
-## 1.21.3 — 2026-12-16
+## 1.22.0 — 2026-12-17
 
-Weekly reset dates written with a comma or a weekday are now read, oversized
-transcript records no longer stall the watcher, and psmux on Windows keeps its
-monitors.
+herdr-core (the Herdr app's terminal server) is a new backend, Kimi Code 2.x
+and Antigravity's CLI are recovered from their own logs, and `unsnooze
+sessions` shows which agents are still running with no terminal attached.
+Also: weekly reset dates with a comma or weekday, oversized transcripts, psmux
+panes on Windows, and a stuck Linux resumer lock.
+
+### herdr-core
+
+- New `hc` backend for herdr-core, the terminal server behind the Herdr app.
+  Inside a Herdr tab, `claude` is no longer nested in tmux, and a limit stop
+  is resumed in the tab that holds the conversation instead of a second copy
+  in a new session (#73, thanks @sparsh985).
+- hc is used only from a Herdr tab (never auto-picked as merely installed),
+  the daemon does not inherit the tab, an inherited `HC_TERMINAL_ID` is
+  trusted only if that tab runs the process, and keystrokes are refused when
+  the terminal's server is unknown.
+- A conversation hosted by `claude rc` (remote control) is left to rc.
+
+### Kimi Code
+
+- Kimi Code 2.x is detected and resumed: sessions under `~/.kimi-code`,
+  `--session` resume, and its 5-hour/weekly quota errors, read from the main
+  agent's wire log even when the banner is hidden (#56, #57, thanks
+  @snibbor).
+- A Kimi Code session that was archived or deleted marks only that stop
+  failed with a notification; it no longer stops resumes for every agent.
+
+### Antigravity
+
+- Quota stops are read from agy's log files (`~/.gemini/antigravity-cli/log`),
+  so they are caught without a pane, and a headless revive resumes through
+  print mode (`agy --conversation=<id> -p …`) (#69, thanks @KunalGehlot for
+  the investigation).
+- `unsnooze doctor` no longer reports "cannot find headless" for the built-in
+  headless backend, and the Homebrew cask's `antigravity` binary counts as the
+  agent in the foreground (#69).
+
+### Sessions
+
+- `unsnooze sessions`, the TUI and the dashboard show attached clients; a live
+  tmux session with nobody attached is flagged `[DETACHED]` (#55).
+- One low-priority notice when the last client detaches while the agent is
+  still running, with the command to attach (off with `notifications`).
+- Headless revives now have an ownership record (Linux, macOS), so `sessions`
+  lists them, `reap` can close them, and a stop on one that is still running
+  waits instead of starting a second copy.
 
 ### Reset times
 
@@ -36,11 +79,6 @@ monitors.
   of another process read as a live resumer, and the daemon waited forever.
   Thread ids no longer count as live, and are never signalled (#72).
 
-### Antigravity
-
-- `unsnooze doctor` no longer reports "cannot find headless" for the built-in
-  headless backend, and the Homebrew cask's `antigravity` binary counts as
-  the agent in the foreground (#69).
 
 ## 1.21.2 — 2026-11-01
 
