@@ -26,7 +26,7 @@ process.env.UNSNOOZE_NOTIFICATIONS = 'off';
 const REGISTRY = join(DIR, 'claude', 'sessions');
 mkdirSync(REGISTRY, { recursive: true });
 
-const { heldByRemoteControl } = await import('../src/sessions.js');
+const { heldByRemoteControl, sameRegistryProcess } = await import('../src/sessions.js');
 const { hookContext } = await import('../src/hook.js');
 const { dispatchCandidate } = await import('../src/watcher.js');
 const { readState } = await import('../src/state.js');
@@ -93,6 +93,44 @@ test('the transcript watcher leaves a conversation Remote Control holds to rc', 
 });
 
 // In a child with stdin closed: the hook reads its payload from stdin.
+// `ps -o lstart` reads local time; Claude's procStart is the same in UTC.
+const DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const pad = v => String(v).padStart(2, '0');
+const lstart = (d, utc) => {
+  const g = k => d[`get${utc ? 'UTC' : ''}${k}`]();
+  return `${DAYS[g('Day')]} ${MONTHS[g('Month')]} ${g('Date')} ${pad(g('Hours'))}:${pad(g('Minutes'))}:${pad(g('Seconds'))} ${g('FullYear')}`;
+};
+
+test('heldByRemoteControl: a recycled pid is not the rc child that registered it', () => {
+  const started = new Date('2026-12-16T11:33:12Z');
+  const id = sessionId();
+  register({ pid: process.pid, sessionId: id, entrypoint: 'sdk-cli', bridgeSessionId: 'cse_01', procStart: lstart(started, true) });
+  const alive = () => true;
+  assert.equal(heldByRemoteControl(id, REGISTRY, alive, () => lstart(started, false)), true, 'same start: still rc');
+  assert.equal(heldByRemoteControl(id, REGISTRY, alive, () => lstart(new Date(started.getTime() + 3_600_000), false)), false,
+    'a later start under the same pid is some other process');
+  assert.equal(heldByRemoteControl(id, REGISTRY, alive, () => null), true, 'no birth time on this host: trust the pid');
+});
+
+test('sameRegistryProcess compares raw counters exactly and trusts what it cannot compare', () => {
+  assert.equal(sameRegistryProcess({ pid: 1 }, () => 'x'), true, 'no procStart recorded');
+  assert.equal(sameRegistryProcess({ pid: 1, procStart: '12345' }, () => '12345'), true);
+  assert.equal(sameRegistryProcess({ pid: 1, procStart: '12345' }, () => '99999'), false);
+  assert.equal(sameRegistryProcess({ pid: 1, procStart: 'Wed Dec 16 11:33:12 2026' }, () => '12345'), true);
+});
+
+test('watcher: an rc conversation of a sandboxed Claude is read from that Claude\'s registry', () => {
+  const sandbox = join(DIR, 'sandbox-claude');
+  mkdirSync(join(sandbox, 'sessions'), { recursive: true });
+  const id = sessionId();
+  writeFileSync(join(sandbox, 'sessions', `${process.pid}.json`),
+    JSON.stringify({ pid: process.pid, sessionId: id, entrypoint: 'sdk-cli', bridgeSessionId: 'cse_02' }));
+  dispatchCandidate({ agent: 'claude', sessionId: id, cwd: '/tmp/rc-proj', origin: 'sdk-cli',
+    limitType: '5h', resetLine: 'resets 5pm', timestampMs: Date.now(), env: { CLAUDE_CONFIG_DIR: sandbox } });
+  assert.equal(recorded(id), false);
+});
+
 function runHookWith(payload) {
   const hook = pathToFileURL(fileURLToPath(new URL('../src/hook.js', import.meta.url))).href;
   const script = `const { runHook } = await import(${JSON.stringify(hook)});

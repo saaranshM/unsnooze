@@ -27,7 +27,7 @@ import { ROLLOUT_RE, rolloutId } from './agents/codex.js';
 import { parseResetTime, resetAtMs, sourceRank } from './time-parser.js';
 import { getAgent } from './agents/index.js';
 import { modelRemedy } from './patterns.js';
-import { heldByRemoteControl } from './sessions.js';
+import { heldByRemoteControl, registryDir } from './sessions.js';
 import { upsertSession, readState, updateState } from './state.js';
 import { getConfig } from './settings.js';
 import { notify } from './notify.js';
@@ -176,7 +176,7 @@ export function dispatchCandidate(c) {
   if (isPrimeDir(c.cwd)) return;
   // `claude rc` keeps hosting its conversations through a limit stop and
   // resumes them itself: reopening one here would be a second live copy.
-  if (c.agent === 'claude' && heldByRemoteControl(c.sessionId)) {
+  if (c.agent === 'claude' && heldByRemoteControl(c.sessionId, registryDir(c.env?.CLAUDE_CONFIG_DIR))) {
     log(`limit stop via transcript: session=${c.sessionId} is hosted by Remote Control (claude rc) — not recorded`);
     return;
   }

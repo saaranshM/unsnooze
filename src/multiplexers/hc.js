@@ -17,7 +17,7 @@ import { basename, isAbsolute, join } from 'node:path';
 import { promisify } from 'node:util';
 
 import { SessionCreateError } from './session-name.js';
-import { claudeTerminalPids } from '../sessions.js';
+import { claudeTerminalPids, registryDir } from '../sessions.js';
 
 const execFileAsync = promisify(execFileCb);
 
@@ -225,7 +225,7 @@ export function createHc({
       // "no terminal holds it"; only a partial read of a live server throws.
       async findSessionPanes(sessionId, { agent = null, claudeDir = null } = {}) {
         if (!sessionId || (agent && agent !== 'claude')) return [];
-        const pids = sessionPids(sessionId, claudeDir ? join(claudeDir, 'sessions') : undefined);
+        const pids = sessionPids(sessionId, registryDir(claudeDir));
         if (pids.length === 0) return [];
         if (!backend.available()) return [];
         let lsOut;

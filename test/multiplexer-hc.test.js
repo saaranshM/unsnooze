@@ -306,7 +306,8 @@ test('hc findSessionPanes reads the registry of the record\'s own Claude config 
   });
   await hc.findSessionPanes('s', { claudeDir: '/sandbox/.claude' });
   await hc.findSessionPanes('s');
-  assert.deepEqual(dirs, ['/sandbox/.claude/sessions', undefined]);
+  assert.equal(dirs[0], '/sandbox/.claude/sessions');
+  assert.notEqual(dirs[1], dirs[0], 'without one, the default registry');
 });
 
 test('hc findSessionPanes reports claude-code working as working', async () => {
