@@ -156,7 +156,11 @@ test('a large trailing wire record and a partial write cannot hide the last stop
   assert.equal(readCodeState({ cwd: f.cwd, sessionId: f.id }).limit.hit, true);
 });
 
-test('monitor records Kimi from the main wire even with a hidden banner and Claude stop in the same cwd', async () => {
+// The Claude transcript half needs dashCwd's POSIX project-dir mapping; a
+// Windows cwd (C:\...) is not mapped by it.
+test('monitor records Kimi from the main wire even with a hidden banner and Claude stop in the same cwd', {
+  skip: process.platform === 'win32' ? 'Claude project-dir mapping is POSIX-only' : false,
+}, async () => {
   const f = fixture();
   const t = Date.now() - 10000;
   f.stop(t);
