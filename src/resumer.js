@@ -479,11 +479,21 @@ export async function assessPane(rec, agent, { mux, matchesLease = leaseMatches 
   //   liveness — is our agent still RUNNING in it? (lease pid+birth, or the
   //     foreground command; the stamp alone never counts — it outlives the
   //     agent and the pane may now be the user's shell.)
-  const identity = await paneOwnedByRecord(rec, { mux, matchesLease });
+  // A backend that can tell (herdr-core) vetoes a pane the conversation's
+  // own running process is not in: the stop was attributed to it by an
+  // inherited variable, and its agent is some other conversation.
+  let heldElsewhere = false;
+  if (typeof mux.paneHoldsSession === 'function') {
+    try {
+      heldElsewhere = await mux.paneHoldsSession(rec.pane, rec.sessionId,
+        { claudeDir: rec.env?.CLAUDE_CONFIG_DIR || null }) === false;
+    } catch { /* cannot tell — the checks below decide */ }
+  }
+  const identity = heldElsewhere ? false : await paneOwnedByRecord(rec, { mux, matchesLease });
   const leased = await matchesLease(rec, { mux });
   const owned = identity !== false && (leased || agent.isForegroundCommand(cmd));
   const authorized = owned && contentOwned;
-  return { alive: true, text, busy, d, menu, cmd, contentOwned, identity, leased, owned, authorized };
+  return { alive: true, text, busy, d, menu, cmd, contentOwned, identity, leased, owned, authorized, heldElsewhere };
 }
 
 // Dry-run: what WOULD dispatch do with this record right now, and why.
@@ -569,6 +579,10 @@ export async function planFor(rec, {
     if (a.captureError) {
       gates.push(`pane capture failed (${a.captureError}) — dispatch would record the error and retry with backoff`);
       return { ...base, action: 'retry', target: { pane: rec.pane } };
+    }
+    if (a.heldElsewhere) {
+      gates.push(`this conversation runs outside ${rec.mux} pane ${rec.pane} — would mark failed and notify rather than type there or clone it`);
+      return { ...base, action: 'give-up' };
     }
     if (a.busy) {
       gates.push('agent is mid-work (busy footer) — dispatch defers, never interrupts');
@@ -891,6 +905,12 @@ export async function dispatchOne(rec, {
         lastError: `capture: ${a.captureError}`,
       }, { expect: ['stopped'] })) return 'stale';
       return 'retry';
+    }
+    // Neither typed into (its agent is another conversation) nor reopened
+    // (the conversation is live elsewhere: a new tab would clone it).
+    if (a.heldElsewhere) {
+      return giveUpOnExistingPane(rec,
+        `this conversation runs outside ${rec.mux} pane ${paneLabel(rec)} — resume it where it runs`, notifier);
     }
     if (a.busy) return 'busy';
     if (a.menu) {

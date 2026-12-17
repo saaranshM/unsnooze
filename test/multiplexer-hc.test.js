@@ -355,3 +355,42 @@ test('parseProcessTable reads `ps -o pid=,ppid=` output', () => {
   assert.equal(table.get(1), 0);
   assert.equal(table.size, 3);
 });
+
+// --- is the agent really in the terminal HC_TERMINAL_ID names? ---
+
+test('hc runsProcess: the terminal\'s program must be an ancestor of the process', () => {
+  // claude 901 → launcher 900 → zsh 600 (t1f's shell)
+  const parents = new Map([[901, 900], [900, 600], [600, 10], [10, 1], [950, 10]]);
+  let reply = { status: 0, stdout: terminal({ pid: 600 }) };
+  const spawner = fakeSpawner(() => reply);
+  const hc = createHc({ spawner, env: {}, processParentsSync: () => parents }).bind(SOCKET);
+  assert.equal(hc.runsProcess('t1f', 901), true);
+  assert.deepEqual(spawner.calls.at(-1).args, ['get', 't1f', '--json']);
+  assert.equal(spawner.calls.at(-1).options.env.HC_SOCKET, SOCKET, 'asks the tab\'s own server');
+  // `code .` from the tab: VS Code is not under the tab's shell any more.
+  assert.equal(hc.runsProcess('t1f', 950), false);
+  reply = { status: 1, stdout: '' };
+  assert.equal(hc.runsProcess('t1f', 901), false, 'a terminal this server does not know');
+  reply = { status: 0, stdout: 'garbage' };
+  assert.equal(hc.runsProcess('t1f', 901), false);
+  const failingPs = createHc({ spawner, env: {}, processParentsSync: () => { throw new Error('ps'); } });
+  reply = { status: 0, stdout: terminal({ pid: 600 }) };
+  assert.equal(failingPs.runsProcess('t1f', 901), false);
+  assert.equal(createHc({ spawner, env: {}, platform: 'win32' }).runsProcess('t1f', 901), false);
+  assert.equal(hc.runsProcess(null, 901), false);
+});
+
+test('hc paneHoldsSession: false only when the conversation runs and not in this terminal', async () => {
+  const make = ({ pids = [901], parents, pid = 600, failGet = false }) => createHc({
+    spawner: fakeSpawner(() => { if (failGet) throw new Error('exit 1'); return terminal({ pid }); }),
+    env: {}, sessionPids: () => pids, processParents: async () => new Map(parents),
+  });
+  const tree = [[901, 900], [900, 600], [600, 10], [777, 10]];
+  assert.equal(await make({ parents: tree }).paneHoldsSession('t1f', 's'), true);
+  assert.equal(await make({ parents: tree, pids: [777] }).paneHoldsSession('t1f', 's'), false,
+    'the conversation is open somewhere else; this tab\'s claude is another one');
+  assert.equal(await make({ parents: tree, pids: [] }).paneHoldsSession('t1f', 's'), null, 'registry knows nothing');
+  assert.equal(await make({ parents: tree, pids: [4242] }).paneHoldsSession('t1f', 's'), null, 'its process has exited');
+  assert.equal(await make({ parents: tree, failGet: true }).paneHoldsSession('t1f', 's'), null);
+  assert.equal(await make({ parents: tree }).paneHoldsSession('t1f', null), null);
+});

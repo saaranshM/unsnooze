@@ -17,7 +17,7 @@ import { upsertSession } from './state.js';
 import { latestRateLimitFromTranscript } from './watchers/claude.js';
 import { getMultiplexer } from './multiplexer.js';
 import { tmuxPaneFromEnv } from './multiplexers/tmux.js';
-import { spawnResumerIfNeeded, ensureDaemon } from './spawn.js';
+import { spawnResumerIfNeeded, ensureDaemon, TERMINAL_ENV } from './spawn.js';
 import { makeLogger } from './logger.js';
 import { addressHash } from './lease.js';
 import { prepareCalibrationSample, applyCalibrationToState } from './usage.js';
@@ -40,6 +40,27 @@ function classify(payload, raw) {
   if (/rate.?limit|usage.?limit/i.test(hay)) return 'rate_limit';
   if (/overloaded|server_error|529|503/i.test(hay)) return 'overload';
   return 'unknown';
+}
+
+// A herdr-core tab's HC_TERMINAL_ID is inherited by everything started from
+// it: `code .`, or a terminal app opened from the tab, hands it to a Claude
+// running somewhere else entirely. Recorded as is, the reset would type into
+// whatever claude that tab runs. So the tab counts only when its program is an
+// ancestor of this hook (and so of the Claude that ran it); otherwise the stop
+// is recorded as if the variables were never there.
+export function confirmTerminalPane(context, env = process.env, payload = {}, {
+  mux = null, pid = process.pid,
+} = {}) {
+  if (context.muxName !== 'hc' || !context.pane) return context;
+  mux ??= getMultiplexer('hc', { owner: context.paneOwner });
+  if (typeof mux.runsProcess !== 'function' || mux.runsProcess(context.pane, pid)) return context;
+  const rest = { ...env };
+  for (const key of TERMINAL_ENV) delete rest[key];
+  if (rest.UNSNOOZE_MUX === 'hc') {
+    for (const key of ['UNSNOOZE_MUX', 'UNSNOOZE_PANE', 'UNSNOOZE_PANE_OWNER']) delete rest[key];
+  }
+  log(`StopFailure: herdr-core terminal ${context.pane} does not run this agent (an inherited variable) — not recording it as the pane`);
+  return hookContext(rest, payload);
 }
 
 export function hookContext(env = process.env, payload = {}) {
@@ -94,7 +115,7 @@ export async function runHook(rest = [], { ensureDaemonFn = ensureDaemon } = {})
       return 0;
     }
 
-    const { muxName, pane: rawPane, paneOwner } = hookContext(process.env, payload);
+    const { muxName, pane: rawPane, paneOwner } = confirmTerminalPane(hookContext(process.env, payload), process.env, payload);
     const leaseId = process.env.UNSNOOZE_LEASE_ID || null;
     const mux = getMultiplexer(muxName, { owner: paneOwner });
     // Same guard as the launcher: a pane we cannot prove we are addressing on

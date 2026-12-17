@@ -54,6 +54,12 @@ async function readProcessParents() {
   return parseProcessTable(stdout);
 }
 
+function readProcessParentsSync() {
+  const result = spawnSync('ps', ['-A', '-o', 'pid=,ppid='], { encoding: 'utf8' });
+  if (result.status !== 0) throw new Error('unsnooze: ps failed');
+  return parseProcessTable(result.stdout);
+}
+
 // The process and every ancestor of it, stopping at init and at any cycle.
 function lineage(pid, parents) {
   const seen = new Set();
@@ -74,6 +80,7 @@ export function createHc({
   env = process.env,
   sessionPids = claudeTerminalPids,
   processParents = readProcessParents,
+  processParentsSync = readProcessParentsSync,
   platform = process.platform,
   socketExists = existsSync,
 } = {}) {
@@ -136,6 +143,44 @@ export function createHc({
       currentPaneId() {
         if (env.UNSNOOZE_MUX === 'hc' && env.UNSNOOZE_PANE) return env.UNSNOOZE_PANE;
         return env.HC_TERMINAL_ID || null;
+      },
+
+      // Whether this terminal's own program (the tab's shell, or what `hc run`
+      // started) is `pid` or an ancestor of it. HC_TERMINAL_ID is inherited by
+      // everything a tab starts — `code .`, a terminal app opened from it — so
+      // the variable alone does not mean the agent runs in that tab. Anything
+      // unreadable is "no". Synchronous: the launcher decides before it
+      // starts the agent.
+      runsProcess(pane, pid) {
+        if (!pane || platform === 'win32') return false;
+        try {
+          const result = spawner('hc', ['get', String(pane), '--json'], { sync: true, encoding: 'utf8', env: childEnv() });
+          if (result?.status !== 0) return false;
+          const info = parseJson(result.stdout, 'get');
+          return Number.isInteger(info?.pid) && lineage(pid, processParentsSync()).has(info.pid);
+        } catch {
+          return false;
+        }
+      },
+
+      // Before typing into a recorded terminal: false when Claude's registry
+      // shows this conversation running and none of its processes is in this
+      // terminal (the stop was misattributed, and whatever claude the tab runs
+      // is another conversation); null when there is nothing to compare.
+      async paneHoldsSession(pane, sessionId, { claudeDir = null } = {}) {
+        if (!sessionId || platform === 'win32') return null;
+        const pids = sessionPids(sessionId, registryDir(claudeDir));
+        if (pids.length === 0) return null;
+        try {
+          const parents = await processParents();
+          const live = pids.filter(pid => parents.has(pid));
+          if (live.length === 0) return null;
+          const info = await getTerminal(String(pane));
+          if (!Number.isInteger(info?.pid)) return null;
+          return live.some(pid => lineage(pid, parents).has(info.pid));
+        } catch {
+          return null;
+        }
       },
 
       // The live screen. Every decision reads only its last few rows (banner,

@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { hookContext } from '../src/hook.js';
+import { hookContext, confirmTerminalPane } from '../src/hook.js';
 import { resolvePaneOwner } from '../src/launcher.js';
 import { createMultiplexerFactory } from '../src/multiplexer.js';
 import { attachHint } from '../src/multiplexers/session-name.js';
@@ -130,4 +130,23 @@ test('hook records no pane for a Claude that is not the terminal\'s own UI', () 
   }, {}), { muxName: 'hc', pane: null, paneOwner: null });
   assert.equal(hookContext({ TMUX: '/tmp/t,1,0', TMUX_PANE: '%3', CLAUDE_CODE_ENTRYPOINT: 'sdk-cli' }, {}).pane, null);
   assert.equal(hookContext({ HC_TERMINAL_ID: 't1f', CLAUDE_CODE_ENTRYPOINT: 'cli' }, {}).pane, 't1f');
+});
+
+test('hook keeps the herdr-core tab only when the agent runs in it', () => {
+  const env = { HC_TERMINAL_ID: 't1f', HC_TERMINAL_SOCKET: SOCKET };
+  const asked = [];
+  const tab = runs => ({ runsProcess: (pane, pid) => { asked.push([pane, pid]); return runs; } });
+  assert.deepEqual(confirmTerminalPane(hookContext(env, {}), env, {}, { mux: tab(true), pid: 4321 }),
+    { muxName: 'hc', pane: 't1f', paneOwner: SOCKET });
+  assert.deepEqual(asked, [['t1f', 4321]]);
+  // `code .` from the tab: the variable came along, the agent is elsewhere.
+  assert.deepEqual(confirmTerminalPane(hookContext(env, {}), env, {}, { mux: tab(false), pid: 4321 }),
+    { muxName: 'tmux', pane: null, paneOwner: null });
+  // Same for a launch that took the inherited tab as its managed pane.
+  const managed = { ...env, UNSNOOZE_MUX: 'hc', UNSNOOZE_PANE: 't1f', UNSNOOZE_PANE_OWNER: SOCKET };
+  assert.deepEqual(confirmTerminalPane(hookContext(managed, {}), managed, {}, { mux: tab(false) }),
+    { muxName: 'tmux', pane: null, paneOwner: null });
+  // Nothing else is second-guessed.
+  const tmuxCtx = hookContext({ TMUX: '/tmp/t,1,0', TMUX_PANE: '%3' }, {});
+  assert.equal(confirmTerminalPane(tmuxCtx, {}, {}, { mux: tab(false) }), tmuxCtx);
 });

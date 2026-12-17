@@ -1807,3 +1807,16 @@ test('hc: the lookup reads the registry of the record\'s own Claude config dir',
   await planFor(rec, { mux: tmuxWithoutPane(), paneFinders: () => [finder] });
   assert.equal(asked.claudeDir, '/sandbox/.claude');
 });
+
+test('hc: a recorded tab the conversation does not run in is neither typed into nor cloned', async () => {
+  // Recorded from an inherited HC_TERMINAL_ID: the tab runs an idle claude,
+  // but a different conversation; this one is open somewhere else.
+  const rec = seed({ mux: 'hc', pane: 't1f', paneOwner: HC_SOCKET, muxSession: 't1f', origin: 'cli' });
+  const hc = hcFake({ matches: [], cmd: 'claude' });
+  hc.paneHoldsSession = async () => false;
+  assert.equal(await dispatchOne(rec, { mux: hc, notifier: () => {} }), 'skipped');
+  assert.equal(hc.calls.sent.length + hc.calls.windows, 0);
+  assert.match(readState().sessions[rec.key].lastError, /runs outside hc pane/);
+  const again = seed({ mux: 'hc', pane: 't1f', paneOwner: HC_SOCKET, muxSession: 't1f', origin: 'cli' });
+  assert.equal((await planFor(again, { mux: hc })).action, 'give-up');
+});
