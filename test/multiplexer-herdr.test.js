@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, symlinkSync, unlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -563,6 +563,36 @@ test('newWindow matches a project by a pane foreground cwd when no launch cwd do
     ['--session', 'revival', 'tab', 'create', '--workspace', 'w3']);
 });
 
+test('newWindow matches a project across symlinked directory paths', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'unsnooze-symlink-test-'));
+  const link = join(tmpdir(), `unsnooze-symlink-link-${Date.now()}`);
+  try {
+    symlinkSync(dir, link);
+  } catch {
+    rmSync(dir, { recursive: true, force: true });
+    return;
+  }
+  try {
+    const spawner = fakeSpawner((_file, args, options) => {
+      if (args.join(' ') === 'session list --json') return runningNamedSession;
+      if (args.join(' ').endsWith('pane list')) return JSON.stringify({
+        result: { panes: [{ pane_id: 'w4:p1', workspace_id: 'w4', cwd: dir, foreground_cwd: dir }] },
+      });
+      if (args.includes('tab') && args.includes('create')) return tabCreated;
+      if (options.detach) return { pid: 1234, unref() {} };
+      return '';
+    });
+    await createHerdr({ spawner, env: {} })
+      .newWindow('revival', link, { file: 'node', args: [], env: {} });
+    const tab = spawner.calls.find(call => call.args.includes('tab'));
+    assert.deepEqual(tab.args.slice(0, 6),
+      ['--session', 'revival', 'tab', 'create', '--workspace', 'w4']);
+  } finally {
+    try { unlinkSync(link); } catch {}
+    try { rmSync(dir, { recursive: true, force: true }); } catch {}
+  }
+});
+
 test('newWindow creates a workspace when the matched one closed under it', async () => {
   const spawner = fakeSpawner((_file, args, options) => {
     if (args.join(' ') === 'session list --json') return runningNamedSession;
@@ -969,4 +999,34 @@ test('an undeliverable argument fails before dispatch, not after', () => {
   );
   assert.equal(spawner.calls.some(call => call.args.includes('run')), false,
     'nothing was typed into a pane');
+});
+
+test('findSessionPanes matches by agent session id across sessions, never by cwd', async () => {
+  const pane = (id, value, extra = {}) => ({
+    pane_id: id, cwd: '/repo', agent_status: 'idle',
+    agent_session: { agent: 'claude', kind: 'id', source: 'herdr:claude', value }, ...extra,
+  });
+  const spawner = fakeSpawner((_file, args) => {
+    const line = args.join(' ');
+    if (line.includes('session list')) {
+      return JSON.stringify({ result: { sessions: [{ name: 'default', running: true }, { name: 'dead', running: false }] } });
+    }
+    if (line.includes('--session default pane list')) {
+      return JSON.stringify({ result: { panes: [
+        pane('w1:p1', 'AAA', { tokens: { unsnooze_owner: 'lease-1' } }),
+        pane('w1:p2', 'BBB'),
+        { pane_id: 'w1:p3', cwd: '/repo', agent_status: 'unknown' },
+      ] } });
+    }
+    throw new Error(`unexpected ${line}`);
+  });
+  const found = await createHerdr({ spawner, env: {} }).findSessionPanes('AAA', { agent: 'claude' });
+  assert.deepEqual(found, [{ pane: 'w1:p1', paneOwner: 'default', status: 'idle', stamp: 'lease-1' }]);
+  assert.deepEqual(await createHerdr({ spawner, env: {} }).findSessionPanes('AAA', { agent: 'codex' }), []);
+  assert.ok(!spawner.calls.some(c => c.args.join(' ').includes('--session dead')));
+});
+
+test('findSessionPanes throws when sessions cannot be listed, rather than reporting none', async () => {
+  const spawner = fakeSpawner(() => { throw new Error('socket closed'); });
+  await assert.rejects(createHerdr({ spawner, env: {} }).findSessionPanes('AAA'), /socket closed/);
 });

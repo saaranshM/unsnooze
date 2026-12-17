@@ -7,8 +7,9 @@
 // Reset-time tails vary by plan: "try again at 3:51 PM." (same day),
 // "try again at Feb 23rd, 2026 9:01 PM." (cross-day), "Try again in 4 days
 // 20 hours 9 minutes." (older builds), or "Try again later." (no timestamp).
-// Transient errors render "stream error: … retrying 4/5 in 1.4s" and must take
-// the overload path, never the ledger.
+// Transient errors render "stream error: … retrying 4/5 in 1.4s" or "Selected
+// model is at capacity. Please try a different model." (ServerOverloaded, which
+// Codex does not retry itself) and must take the overload path, never the ledger.
 
 import { openSync, readSync, closeSync, readdirSync, statSync, existsSync } from 'node:fs';
 import { join, basename } from 'node:path';
@@ -104,9 +105,11 @@ export const patterns = {
     /retrying\s+\d+\/\d+/i,        // internal stream-error retry — don't inject
   ],
   idleRegex: /›/,                  // composer: "› Ask Codex to do anything"
-  overloadPatterns: [/stream error/i, /exceeded retry limit/i],
-  transientPatterns: [/stream error/i, /exceeded retry limit/i],
+  overloadPatterns: [/stream error/i, /exceeded retry limit/i, /model is at capacity/i],
+  transientPatterns: [/stream error/i, /exceeded retry limit/i, /model is at capacity/i],
 };
+
+const FOOTER_RE = /\s·\s|\d+% context left|\? for shortcuts/;
 
 // A submitted user turn uses the same › glyph as the composer. Only accept
 // the LAST prompt, followed directly by a blank line and Codex's status footer.
@@ -117,11 +120,10 @@ export function pendingCodexPrompt(text, message) {
   const start = lines.findLastIndex(line => /^\s*›/.test(line));
   if (start < 0) return false;
   const tail = lines.slice(start + 1);
-  const footer = tail.findIndex((line, i) => i > 0 && !tail[i - 1].trim()
-    && (/\s·\s/.test(line) || /(?:\d+% context left|\? for shortcuts)/.test(line)));
+  const footer = tail.findIndex((line, i) => i > 0 && !tail[i - 1].trim() && FOOTER_RE.test(line));
   if (footer < 0) return false;
-  if (tail.slice(footer + 1).some(line => line.trim()
-    && !/(?:\d+% context left|\? for shortcuts)/.test(line))) return false;
+  // The footer can span rows ("⚠ 9 warnings · f2 to view" under the status bar, #62).
+  if (tail.slice(footer + 1).some(line => line.trim() && !FOOTER_RE.test(line))) return false;
   // Ignore wrapping and the extra newline swallowed by paste-burst handling.
   const compact = value => value.replace(/\s/g, '');
   const draft = [lines[start].replace(/^\s*›\s?/, ''), ...tail.slice(0, footer)].join('\n');
@@ -150,6 +152,19 @@ export function rolloutId(path) {
   const m = basename(path).match(ROLLOUT_RE);
   return m ? m[1].toLowerCase() : null;
 }
+
+// A multi-agent v2 sub-agent writes its own rollout, in the same cwd, whose
+// session_meta names the thread that spawned it (top-level parent_thread_id,
+// and source.subagent.thread_spawn.parent_thread_id). Codex refuses to resume
+// a sub-agent on its own ("resume the parent first"), so the conversation's
+// resumable id is the parent's (#49, #50).
+export function subagentParent(payload) {
+  const id = payload?.parent_thread_id
+    ?? payload?.source?.subagent?.thread_spawn?.parent_thread_id;
+  return typeof id === 'string' && id ? id : null;
+}
+
+const PARENT_IN_HEAD_RE = new RegExp(`"parent_thread_id"\\s*:\\s*"(${UUID})"`, 'i');
 
 function fileHead(path, bytes = 4096) {
   let fd;
@@ -186,7 +201,11 @@ export function latestSessionId(cwd, aroundTs = null, sessionsRoot = join(CODEX_
   // JSON-escape the cwd the way it appears inside the meta line.
   const needle = cwd ? JSON.stringify(cwd).slice(1, -1) : null;
   for (const f of files.slice(0, 20)) {
-    if (!needle || fileHead(f.path).includes(needle)) return f.id;
+    const head = fileHead(f.path);
+    if (needle && !head.includes(needle)) continue;
+    // A sub-agent's rollout is usually the newest in the cwd; it names the
+    // pane's conversation through its parent.
+    return head.match(PARENT_IN_HEAD_RE)?.[1] ?? f.id;
   }
   return null;
 }
@@ -228,6 +247,16 @@ export default {
   // resume-now only wakes stopped ones — it would answer "no matching stopped
   // sessions" to the one command the notification told the user to run.
   modelRemedy: 'add credits or raise the spend cap in the ChatGPT workspace (or ask its owner to), then continue the session in Codex',
+  // Revival refusals no retry can fix (codex-cli 0.158–0.163 wording, #49):
+  // another Codex process, usually the Desktop app's app-server, owns the
+  // thread; or the id is a multi-agent v2 sub-agent, resumable only through
+  // its parent.
+  reviveRefusals: [
+    { pattern: /already has an active writer/i,
+      reason: 'the thread is still open in another Codex process (usually Codex Desktop) — continue it there, or close it there so unsnooze can resume it' },
+    { pattern: /cannot resume an unloaded multi-agent v2 sub-agent/i,
+      reason: 'this is a Codex sub-agent thread; it continues when its parent session does' },
+  ],
   // Resume takes the prompt in argv — `codex resume <id> "msg"` starts the turn
   // immediately, nothing to type into the TUI.
   //

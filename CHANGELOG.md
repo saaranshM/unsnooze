@@ -1,5 +1,121 @@
 # Changelog
 
+## 1.21.3 — 2026-12-16
+
+Weekly reset dates written with a comma or a weekday are now read, oversized
+transcript records no longer stall the watcher, and psmux on Windows keeps its
+monitors.
+
+### Reset times
+
+- `resets Nov 26, 8am (Europe/Paris)` and `resets Thu, Nov 26 at 8:00 AM`
+  were not recognised (the second was read as Thursday midnight), so a weekly
+  stop got a ~15-minute fallback instead of the real reset (#68).
+
+### Watcher
+
+- A JSONL record longer than the 10 MiB read window pinned the watcher's
+  offset, and every later record, including limit stops, was missed. It now
+  reads past an oversized record (#70).
+
+### Windows (psmux)
+
+- psmux 3.4.0 read `session:%1` as a window name, so Codex and Antigravity
+  monitors exited on their first check. Pane targets are now resolved to
+  `session:@window.%id` and verified before every pane command (#66, #67).
+
+### herdr
+
+- A project opened through a symlinked path (e.g. `/tmp` → `/private/tmp`)
+  now matches its existing workspace, so revival opens a tab instead of a
+  duplicate workspace (#65).
+
+### Daemon
+
+- On Linux a stale `resumer.lock` whose pid had been recycled as a thread id
+  of another process read as a live resumer, and the daemon waited forever.
+  Thread ids no longer count as live, and are never signalled (#72).
+
+### Antigravity
+
+- `unsnooze doctor` no longer reports "cannot find headless" for the built-in
+  headless backend, and the Homebrew cask's `antigravity` binary counts as
+  the agent in the foreground (#69).
+
+## 1.21.2 — 2026-11-01
+
+A Codex wake prompt left unsent under a two-row footer is now submitted, and
+a headless revive is stopped along with the agent it started.
+
+### Codex
+
+- Codex can draw a second footer row under its status bar (`⚠ 9 warnings · f2
+  to view`). unsnooze read that row as output after the prompt, so a wake
+  message typed but not submitted was missed: it never pressed Enter again
+  and marked the session resumed. Footer rows are now recognised; a reply
+  printed after the footer still counts as submitted (#62, #63).
+
+### Headless
+
+- Stopping a headless revival killed only unsnooze's launcher process, and
+  the agent under it (e.g. `codex exec … resume`) kept running with nothing
+  tracking it. On macOS and Linux the launcher and agent are now stopped
+  together (#55, #64).
+
+## 1.21.1 — 2026-10-26
+
+A herdr session that is still open is now resumed in its own pane instead of a
+new tab.
+
+### herdr
+
+- When a stopped session has no pane on record (it was detected from its
+  transcript), or its recorded pane is gone, unsnooze now finds the herdr pane
+  already holding that conversation by its session id and resumes there,
+  instead of opening a new tab that duplicated the conversation. If herdr
+  reports the agent there as working, unsnooze waits (#47, #48).
+- unsnooze never guesses. If two panes claim the session, or the pane holding
+  it isn't safe to type into, the stop is marked failed with the reason and
+  one notification. If another unsnooze owns the pane, or herdr can't be
+  read, it counts as a failed attempt, so the stop still ends normally.
+
+## 1.21.0 — 2026-10-24
+
+Codex sub-agents no longer show up as a second, unresumable session, a thread
+Codex Desktop still holds fails once with a reason instead of five times,
+`unsnooze update` works on Windows, and the dashboard can stay out of the way.
+
+### Codex
+
+- A Codex session that spawns multi-agent sub-agents was tracked twice per
+  limit stop: once for the conversation, and once for the sub-agent's own
+  rollout, which Codex refuses to resume. That second record burned five
+  attempts and sent a "gave up" notification on every stop. A sub-agent's stop
+  is now recorded under its parent thread, so one stop is one record (#50).
+- A headless revive of a thread that Codex Desktop still has open fails with
+  "already has an active writer" no matter how often it is retried. unsnooze
+  now stops after the first attempt and tells you to continue the thread in
+  Codex Desktop, or close it there so unsnooze can take over (#49).
+- "Selected model is at capacity" is retried as an overload, like a stream
+  error, instead of leaving the session sitting at the prompt (#46).
+
+### Dashboard
+
+- `unsnooze config set autoDashboard off` (or `UNSNOOZE_AUTO_DASHBOARD=off`)
+  keeps `status`, `usage` and `sessions` in their plain terminal view on a
+  TTY. `unsnooze dashboard` still opens the full dashboard (#54).
+- The daemon and watchers no longer load React and Ink unless the dashboard
+  actually opens, roughly halving their memory use.
+
+### Install and update
+
+- A shell rc file that is a symlink into a dotfiles repository stays a symlink:
+  install, update and uninstall edit the file it points to, and the backups
+  sit next to that file. This also fixes `EPERM` on a link with macOS `uchg`
+  set (#51, #53).
+- `unsnooze update` and `unsnooze doctor` failed on Windows with
+  `spawnSync npm ENOENT`. They now run npm in a way Windows accepts (#49).
+
 ## 1.20.1 — 2026-10-08
 
 `unsnooze help` lists the usage flags in the right place again, and the docs'

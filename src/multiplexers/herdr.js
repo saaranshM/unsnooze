@@ -7,6 +7,7 @@
 // roots: desktop/isolated Claude sessions cannot be resumed without them.
 
 import { execFile as execFileCb, spawn, spawnSync } from 'node:child_process';
+import { realpathSync } from 'node:fs';
 import { constants as osConstants } from 'node:os';
 import { basename } from 'node:path';
 import { promisify } from 'node:util';
@@ -284,7 +285,17 @@ export function createHerdr({ spawner = defaultSpawner, env = process.env } = {}
     const samePath = (a, b) => {
       if (typeof a !== 'string' || typeof b !== 'string' || !a || !b) return false;
       const trim = value => (value.length > 1 ? value.replace(/\/+$/, '') : value);
-      return trim(a) === trim(b);
+      const ta = trim(a);
+      const tb = trim(b);
+      if (ta === tb) return true;
+      try {
+        const canonical = p => {
+          try { return realpathSync.native(p); } catch { return realpathSync(p); }
+        };
+        return canonical(ta) === canonical(tb);
+      } catch {
+        return false;
+      }
     };
 
     // The workspace herdr already has open on this project, if any.
@@ -524,15 +535,17 @@ export function createHerdr({ spawner = defaultSpawner, env = process.env } = {}
       },
 
       async listSessions() {
-        try {
-          const result = parseResult(await run(['session', 'list', '--json']));
-          const rows = Array.isArray(result?.sessions) ? result.sessions : [];
-          return rows
-            .filter(row => typeof row?.name === 'string' && row.name)
-            .map(row => ({ name: row.name, exited: row.running === false }));
-        } catch {
-          return [];
-        }
+        try { return await backend.readSessions(); } catch { return []; }
+      },
+
+      // listSessions, but a failed `session list` throws instead of reading as
+      // "no sessions".
+      async readSessions() {
+        const result = parseResult(await run(['session', 'list', '--json']));
+        const rows = Array.isArray(result?.sessions) ? result.sessions : [];
+        return rows
+          .filter(row => typeof row?.name === 'string' && row.name)
+          .map(row => ({ name: row.name, exited: row.running === false }));
       },
 
       async listSessionPanes(sessionName) {
@@ -542,6 +555,37 @@ export function createHerdr({ spawner = defaultSpawner, env = process.env } = {}
         } catch {
           return [];
         }
+      },
+
+      // Every live pane, in every running session, whose agent reports this
+      // conversation id. herdr tracks `agent_session` per pane, so this finds a
+      // session that is still open somewhere even when unsnooze never recorded
+      // its pane (transcript-only detection) or recorded a stale id. The cwd is
+      // deliberately not consulted: several conversations share a repository.
+      async findSessionPanes(sessionId, { agent = null } = {}) {
+        if (!sessionId) return [];
+        const found = [];
+        let failure = null;
+        for (const row of await backend.readSessions()) {
+          if (row.exited) continue;
+          let panes;
+          try { panes = await listPaneRows(row.name); } catch (err) { failure ??= err; continue; }
+          for (const entry of panes) {
+            const identity = entry?.agent_session;
+            if (!identity || identity.value !== sessionId || !entry.pane_id) continue;
+            if (agent && identity.agent !== agent) continue;
+            found.push({
+              pane: String(entry.pane_id),
+              paneOwner: row.name,
+              status: entry.agent_status ?? null,
+              stamp: entry.tokens?.unsnooze_owner ?? null,
+            });
+          }
+        }
+        // An unreadable session may hold the conversation (or a second pane
+        // for it): a partial answer must not read as "no other pane".
+        if (failure) throw failure;
+        return found;
       },
 
       async closePane(pane) {

@@ -94,7 +94,17 @@ export function pidAlive(pid) {
   // succeeds, so a garbage lock file holding "0" would read as a live holder
   // forever. Number.isFinite alone does not catch it.
   if (!Number.isFinite(pid) || pid <= 0) return false;
-  try { process.kill(pid, 0); return true; } catch { return false; }
+  try { process.kill(pid, 0); } catch { return false; }
+  // Linux: kill(tid, 0) succeeds for a thread id too. A stale lock naming a
+  // recycled pid that is now a non-leader thread of some other process must
+  // not read as a live holder, and must never be signalled (#72).
+  if (process.platform === 'linux') {
+    try {
+      const tgid = /^Tgid:\s*(\d+)/m.exec(readFileSync(`/proc/${pid}/status`, 'utf-8'))?.[1];
+      if (tgid && Number(tgid) !== pid) return false;
+    } catch { /* no /proc entry — trust kill() */ }
+  }
+  return true;
 }
 
 // Spawn the resumer daemon unless one is already running (pidfile check).
