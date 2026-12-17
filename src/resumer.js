@@ -621,6 +621,10 @@ export async function planFor(rec, {
       gates.push(`existing pane ${paneLabel(hit)} holds this session and ${hit.finder.name} reports it working — deferring`);
       return { ...base, action: 'busy', target: { pane: hit.pane } };
     }
+    if (!hit.paneOwner) {
+      gates.push(`existing pane ${hit.pane} holds this session but its ${hit.finder.name} server is unknown — would mark failed and notify rather than type into it`);
+      return { ...base, action: 'give-up' };
+    }
     gates.push(`found existing pane ${paneLabel(hit)} by session id — would resume there if idle (no new tab)`);
     return { ...base, action: 'inject', target: { pane: hit.pane, session: hit.paneOwner }, message };
   }
@@ -649,7 +653,9 @@ function defaultPaneFinders() {
   for (const name of PANE_FINDER_MUXES) {
     try {
       const finder = getMultiplexer(name);
-      if (finder.available()) finders.push(finder);
+      // hc checks itself, and only once Claude's registry shows a process
+      // for the conversation: no `hc` is run for a stop nothing holds.
+      if (name === 'hc' || finder.available()) finders.push(finder);
     } catch { /* not this one */ }
   }
   return finders;
@@ -665,19 +671,24 @@ function existingPaneFinders(rec, mux, paneFinders) {
 }
 
 // Every match, from every finder, each tagged with the backend that found it.
+// One finder failing does not discard what the others found: `failed` only
+// blocks a stop when nothing matched, since then the unreadable backend may be
+// the one holding the conversation and a new tab could clone it.
 async function lookupExistingPane(rec, agent, mux, paneFinders = defaultPaneFinders) {
   const matches = [];
-  try {
-    for (const finder of existingPaneFinders(rec, mux, paneFinders)) {
-      for (const hit of await finder.findSessionPanes(rec.sessionId, { agent: agent.id })) {
+  let failed = null;
+  const claudeDir = rec.env?.CLAUDE_CONFIG_DIR || null;
+  for (const finder of existingPaneFinders(rec, mux, paneFinders)) {
+    try {
+      for (const hit of await finder.findSessionPanes(rec.sessionId, { agent: agent.id, claudeDir })) {
         matches.push({ ...hit, finder });
       }
+    } catch (err) {
+      log(`${rec.key}: existing-pane lookup in ${finder.name ?? 'multiplexer'} failed: ${err.message}`);
+      failed ??= err;
     }
-  } catch (err) {
-    log(`${rec.key}: existing-pane lookup failed: ${err.message}`);
-    return { matches: [], failed: err };
   }
-  return { matches };
+  return failed && matches.length === 0 ? { matches, failed } : { matches };
 }
 
 // `owner:pane` where the backend scopes panes to an owner, else the pane.
@@ -735,6 +746,12 @@ async function adoptExistingPane(rec, agent, mux, notifier, paneFinders) {
   }
   // The multiplexer's own agent status catches a busy agent the screen scrape can miss.
   if (hit.status === 'working') return { outcome: 'busy' };
+  // Panes are addressed per server: without the owner the keystrokes could
+  // land in a same-named pane elsewhere, and a new tab would clone it.
+  if (!hit.paneOwner) {
+    return { outcome: giveUpOnExistingPane(rec,
+      `${finder.name} pane ${hit.pane} holds this session but its server is unknown — resume it there by hand`, notifier) };
+  }
   // Already pointed at it and it was not safe to resume: a new tab would clone it.
   if (hit.pane === rec.pane && hit.paneOwner === rec.paneOwner) {
     return { outcome: giveUpOnExistingPane(rec,

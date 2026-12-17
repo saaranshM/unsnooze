@@ -11,7 +11,9 @@
 // command are what the resumer checks before typing, as everywhere else.
 
 import { execFile as execFileCb, spawnSync } from 'node:child_process';
-import { basename, isAbsolute } from 'node:path';
+import { existsSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { basename, isAbsolute, join } from 'node:path';
 import { promisify } from 'node:util';
 
 import { SessionCreateError } from './session-name.js';
@@ -72,7 +74,22 @@ export function createHc({
   env = process.env,
   sessionPids = claudeTerminalPids,
   processParents = readProcessParents,
+  platform = process.platform,
+  socketExists = existsSync,
 } = {}) {
+  // The socket hc's default routing reaches when no owner is bound: HC_SOCKET,
+  // else the server HC_SESSION names (default "default") at
+  // $XDG_STATE_HOME/herdr-core/<name>/<name>.sock — the layout of hc 0.1.23.
+  // Only an existing socket counts: a guess that names nothing leaves the
+  // pane ownerless, and an ownerless pane is never typed into.
+  const defaultSocket = () => {
+    if (env.HC_SOCKET) return isAbsolute(env.HC_SOCKET) ? env.HC_SOCKET : null;
+    const name = env.HC_SESSION || 'default';
+    const stateHome = env.XDG_STATE_HOME || join(homedir(), '.local', 'state');
+    const path = join(stateHome, 'herdr-core', name, `${name}.sock`);
+    try { return socketExists(path) ? path : null; } catch { return null; }
+  };
+
   const build = owner => {
     // The owner is the herdr-core server's socket (the terminal's
     // HC_TERMINAL_SOCKET). Addresses are per-server, so a bound backend talks
@@ -87,6 +104,15 @@ export function createHc({
       return next;
     };
     const run = (...args) => spawner('hc', args, { env: childEnv() });
+    // Typing reaches a terminal by address, and addresses are per server: as
+    // herdr.js does without a session, refuse rather than let hc's default
+    // routing pick a server that may hold a different t1f.
+    const typed = (...args) => {
+      if (!owner) throw new Error('unsnooze: hc pane operation requires a server socket owner');
+      return run(...args);
+    };
+    // The server a call with no bound owner actually reached.
+    const serverSocket = () => owner || defaultSocket();
     const getTerminal = async address => parseJson(await run('get', address, '--json'), 'get');
 
     const backend = {
@@ -94,6 +120,9 @@ export function createHc({
       owner,
 
       available() {
+        // Its pane finder reads the process tree with ps(1) and revivals go
+        // through env(1); neither exists on Windows.
+        if (platform === 'win32') return false;
         try {
           const result = spawner('hc', ['--version'], { sync: true, encoding: 'utf8', env: childEnv() });
           return result?.status === 0 && /^hc \d+\.\d+/.test(String(result.stdout));
@@ -129,11 +158,11 @@ export function createHc({
       // user is still typing), so there is no separate submit. `--` keeps a
       // message that starts with a dash from being read as an option.
       async sendText(pane, text) {
-        await run('send', String(pane), '--', text);
+        await typed('send', String(pane), '--', text);
       },
 
       async sendKey(pane, key) {
-        await run('keys', String(pane), KEY_NAMES[key] || String(key).toLowerCase());
+        await typed('keys', String(pane), KEY_NAMES[key] || String(key).toLowerCase());
       },
 
       // The unit a user attaches to (`hc attach <address>`), recorded as the
@@ -189,11 +218,20 @@ export function createHc({
       // sits between the tab's shell and claude. A claude in a tmux attached
       // from a tab is the tmux server's child, not the tab's, and is not
       // reported: that pane belongs to tmux.
-      async findSessionPanes(sessionId, { agent = null } = {}) {
+      //
+      // Asked about every pane-less stop on the machine, so the cheap check
+      // (any Claude terminal at all?) comes first and hc is not run without
+      // one. No herdr-core (not installed, no server running, unreachable) is
+      // "no terminal holds it"; only a partial read of a live server throws.
+      async findSessionPanes(sessionId, { agent = null, claudeDir = null } = {}) {
         if (!sessionId || (agent && agent !== 'claude')) return [];
-        const pids = sessionPids(sessionId);
+        const pids = sessionPids(sessionId, claudeDir ? join(claudeDir, 'sessions') : undefined);
         if (pids.length === 0) return [];
-        const listed = parseJson(await run('ls', '--json'), 'ls');
+        if (!backend.available()) return [];
+        let lsOut;
+        try { lsOut = await run('ls', '--json'); } catch { return []; }
+        const paneOwner = serverSocket();
+        const listed = parseJson(lsOut, 'ls');
         const terminals = (Array.isArray(listed?.terminals) ? listed.terminals : [])
           .filter(row => row?.state === 'live' && row.address && !String(row.address).includes('/'));
         if (terminals.length === 0) return [];
@@ -207,7 +245,7 @@ export function createHc({
           if (!holders.has(info?.pid)) continue;
           found.push({
             pane: String(row.address),
-            paneOwner: owner,
+            paneOwner,
             status: info.status?.state ?? null,
             stamp: info.labels?.[OWNER_LABEL] ?? null,
           });
@@ -235,7 +273,7 @@ export function createHc({
         const pane = String(created.address);
         // `session` is what status and attach hints name: herdr-core has no
         // session, so it is the terminal itself (`hc attach t2a`).
-        return { pane, paneOwner: owner, session: pane };
+        return { pane, paneOwner: serverSocket(), session: pane };
       },
 
       // A herdr-core terminal is started from the Herdr app (or `hc run`), not

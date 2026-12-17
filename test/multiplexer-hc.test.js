@@ -92,7 +92,7 @@ test('hc capturePane reads the live screen; captureScrollback adds history', asy
 
 test('hc sendText pastes and submits in one `hc send`, text guarded by --', async () => {
   const spawner = fakeSpawner(() => '{}');
-  const hc = createHc({ spawner, env: {} });
+  const hc = createHc({ spawner, env: {} }).bind(SOCKET);
   await hc.sendText('t1f', '--continue\nsecond line');
   assert.equal(spawner.calls.length, 1, 'hc send presses Enter itself — a second Enter would submit twice');
   assert.deepEqual(spawner.calls[0].args, ['send', 't1f', '--', '--continue\nsecond line']);
@@ -100,11 +100,27 @@ test('hc sendText pastes and submits in one `hc send`, text guarded by --', asyn
 
 test('hc sendKey maps unsnooze key names to hc key names', async () => {
   const spawner = fakeSpawner(() => '{}');
-  const hc = createHc({ spawner, env: {} });
+  const hc = createHc({ spawner, env: {} }).bind(SOCKET);
   for (const key of ['Enter', 'Up', 'Down', 'Escape']) await hc.sendKey('t1f', key);
   assert.deepEqual(spawner.calls.map(c => c.args), [
     ['keys', 't1f', 'enter'], ['keys', 't1f', 'up'], ['keys', 't1f', 'down'], ['keys', 't1f', 'esc'],
   ]);
+});
+
+test('hc never types without knowing which server owns the terminal', async () => {
+  // Addresses are per server: hc's default routing could reach another
+  // server's t1f. herdr.js refuses pane operations without a session the same way.
+  const spawner = fakeSpawner(() => '{}');
+  const hc = createHc({ spawner, env: { HC_SOCKET: SOCKET } });
+  await assert.rejects(hc.sendText('t1f', 'Continue.'), /requires a server socket owner/);
+  await assert.rejects(hc.sendKey('t1f', 'Enter'), /requires a server socket owner/);
+  assert.equal(spawner.calls.length, 0);
+});
+
+test('hc is never available on Windows', () => {
+  const spawner = fakeSpawner(() => ({ status: 0, stdout: 'hc 0.1.23\n' }));
+  assert.equal(createHc({ spawner, env: {}, platform: 'win32' }).available(), false);
+  assert.equal(spawner.calls.length, 0);
 });
 
 test('hc paneAlive is a live terminal; finished or missing is gone', async () => {
@@ -169,7 +185,7 @@ test('hc newWindow starts a detached terminal with the launch env as argv, never
 
 test('hc newWindow without launch env runs the program directly', async () => {
   const spawner = fakeSpawner(() => JSON.stringify({ address: 't2b' }));
-  const hc = createHc({ spawner, env: {} });
+  const hc = createHc({ spawner, env: {}, socketExists: () => false });
   assert.deepEqual(await hc.newWindow('s', '/repo', { file: '/bin/x', args: ['a'] }),
     { pane: 't2b', paneOwner: null, session: 't2b' });
   assert.deepEqual(spawner.calls[0].args.slice(-3), ['--', '/bin/x', 'a']);
@@ -201,9 +217,16 @@ test('hc closePane ends the program, then removes the finished terminal best-eff
 
 // --- finding the terminal that holds a conversation ---
 
-function finderFixture({ terminals, details, pids = [901], parents, failGet = null }) {
+function finderFixture({
+  terminals, details, pids = [901], parents, failGet = null, failLs = null, env = { HC_SOCKET: SOCKET },
+  socketExists = () => false, version = 'hc 0.1.23\n', platform = 'darwin',
+}) {
   const spawner = fakeSpawner(args => {
-    if (args[0] === 'ls') return JSON.stringify({ terminals });
+    if (args[0] === '--version') return { status: 0, stdout: version };
+    if (args[0] === 'ls') {
+      if (failLs) throw failLs;
+      return JSON.stringify({ terminals });
+    }
     if (args[0] === 'get') {
       if (args[1] === failGet) throw new Error('exit 1: core busy');
       return JSON.stringify(details[args[1]]);
@@ -211,7 +234,7 @@ function finderFixture({ terminals, details, pids = [901], parents, failGet = nu
     throw new Error(`unexpected hc ${args.join(' ')}`);
   });
   const hc = createHc({
-    spawner, env: {},
+    spawner, env, socketExists, platform,
     sessionPids: () => pids,
     processParents: async () => new Map(parents),
   });
@@ -234,8 +257,56 @@ test('hc findSessionPanes finds the terminal whose shell is an ancestor of the c
     parents: [[901, 900], [900, 600], [600, 10], [10, 1], [500, 10]],
   });
   assert.deepEqual(await hc.findSessionPanes('sess-1', { agent: 'claude' }), [
-    { pane: 't1k', paneOwner: null, status: 'done', stamp: 'L9' },
+    { pane: 't1k', paneOwner: SOCKET, status: 'done', stamp: 'L9' },
   ]);
+});
+
+test('hc findSessionPanes reports the server it actually queried', async () => {
+  const fixture = over => finderFixture({
+    terminals: [{ address: 't1f', state: 'live' }],
+    details: { t1f: { address: 't1f', pid: 901, labels: {} } },
+    parents: [[901, 10]],
+    ...over,
+  });
+  // A bound backend: its socket.
+  const bound = fixture({ env: {} });
+  assert.equal((await bound.hc.bind('/bound.sock').findSessionPanes('s'))[0].paneOwner, '/bound.sock');
+  // Unbound, hc's default routing: HC_SESSION's server under XDG_STATE_HOME,
+  // when that socket exists.
+  const seen = [];
+  const routed = fixture({
+    env: { HC_SESSION: 'work', XDG_STATE_HOME: '/state' },
+    socketExists: path => { seen.push(path); return true; },
+  });
+  assert.equal((await routed.hc.findSessionPanes('s'))[0].paneOwner, '/state/herdr-core/work/work.sock');
+  // Nothing that names a server: no owner, and the resumer will not type there.
+  const unknown = fixture({ env: { XDG_STATE_HOME: '/state' } });
+  assert.equal((await unknown.hc.findSessionPanes('s'))[0].paneOwner, null);
+});
+
+test('hc findSessionPanes with no reachable herdr-core finds nothing rather than failing', async () => {
+  const base = { terminals: [], details: {}, parents: [[901, 10]] };
+  // Installed, but no server running (or its socket unreachable).
+  const noServer = finderFixture({ ...base, failLs: new Error('exit 1: no server at default.sock') });
+  assert.deepEqual(await noServer.hc.findSessionPanes('sess-1'), []);
+  // Not herdr-core's hc: never asked to list anything.
+  const other = finderFixture({ ...base, version: 'other-hc 2\n' });
+  assert.deepEqual(await other.hc.findSessionPanes('sess-1'), []);
+  assert.deepEqual(other.spawner.calls.map(c => c.args[0]), ['--version']);
+  const windows = finderFixture({ ...base, platform: 'win32' });
+  assert.deepEqual(await windows.hc.findSessionPanes('sess-1'), []);
+  assert.equal(windows.spawner.calls.length, 0);
+});
+
+test('hc findSessionPanes reads the registry of the record\'s own Claude config dir', async () => {
+  const dirs = [];
+  const hc = createHc({
+    spawner: fakeSpawner(), env: {},
+    sessionPids: (id, dir) => { dirs.push(dir); return []; },
+  });
+  await hc.findSessionPanes('s', { claudeDir: '/sandbox/.claude' });
+  await hc.findSessionPanes('s');
+  assert.deepEqual(dirs, ['/sandbox/.claude/sessions', undefined]);
 });
 
 test('hc findSessionPanes reports claude-code working as working', async () => {
