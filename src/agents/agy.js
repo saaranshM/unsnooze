@@ -21,7 +21,7 @@ import { openSync, readSync, closeSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 
-const AGY_DIR = () => process.env.UNSNOOZE_AGY_DIR || join(homedir(), '.gemini', 'antigravity-cli');
+export const AGY_DIR = () => process.env.UNSNOOZE_AGY_DIR || join(homedir(), '.gemini', 'antigravity-cli');
 const SESSION_RECENCY_MS = 5 * 60 * 60 * 1000;
 
 const LIMIT_ANCHORS = [
@@ -119,8 +119,18 @@ export default {
   menu: null,
   // `agy --conversation=<id>` resumes (printed by agy itself on exit);
   // `--continue` reopens the most recent conversation (verified in agy --help).
-  resumeArgs(sessionId) {
-    return { args: sessionId ? [`--conversation=${sessionId}`] : ['--continue'], messageViaPane: true };
+  //
+  // canType: false (headless — no pane to type into): the TUI's idle prompt
+  // can never be scraped or typed into, so the prompt rides in argv through
+  // print mode instead: `agy --conversation=<id> -p "<prompt>"` runs one turn
+  // of that conversation non-interactively (#69). `-p` takes the prompt as its
+  // value (a bare `-p` is rejected, verified against agy 1.5.x), and
+  // resumeExtraArgs go before it so they stay flags.
+  resumeArgs(sessionId, message, { canType = true } = {}) {
+    const args = sessionId ? [`--conversation=${sessionId}`] : ['--continue'];
+    if (canType) return { args, messageViaPane: true };
+    if (!message) return { args, messageViaPane: false };
+    return { args: [...args, '-p', message], messageViaPane: false, extraArgsAt: args.length };
   },
   // v1: every agent launches the bare TUI and gets the prompt typed once idle.
   launchArgs(message) { return { args: [], messageViaPane: true }; },

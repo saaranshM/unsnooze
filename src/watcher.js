@@ -23,6 +23,8 @@ import {
 import { getMultiplexer } from './multiplexer.js';
 import { parseTranscriptLine } from './watchers/claude.js';
 import { parseRolloutLines, rolloutMeta } from './watchers/codex.js';
+import { parseGlogLines, GLOG_FILE_RE } from './watchers/agy.js';
+import { AGY_DIR } from './agents/agy.js';
 import { ROLLOUT_RE, rolloutId } from './agents/codex.js';
 import { parseResetTime, resetAtMs, sourceRank } from './time-parser.js';
 import { getAgent } from './agents/index.js';
@@ -113,6 +115,32 @@ export function codexSource({ roots }) {
   };
 }
 
+// Antigravity CLI (agy): quota stops live only in its per-process glog files
+// (plain text, not JSONL — see watchers/agy.js). Gated on agents.agy like the
+// agent itself; there is no usage channel.
+export function agySource({ roots }) {
+  return {
+    agent: 'agy',
+    roots,
+    enabled: () => getConfig('agents.agy'),
+    match: p => GLOG_FILE_RE.test(basename(p)),
+    parse(lines, path, { offset } = {}) {
+      const hit = parseGlogLines(lines, { path, offset });
+      if (!hit) return [];
+      return [{
+        agent: 'agy',
+        sessionId: hit.sessionId,
+        cwd: hit.cwd,
+        limitType: hit.limitType,
+        resetLine: hit.resetLine,
+        resetAt: null,
+        origin: 'cli',
+        timestampMs: hit.timestampMs,
+      }];
+    },
+  };
+}
+
 // Claude desktop (cowork) sessions are sandboxed: each runs against an
 // isolated CLAUDE_CONFIG_DIR at <session>/local_<id>/.claude, so the global
 // hook never fires and the transcripts live outside ~/.claude. Reviving one
@@ -150,6 +178,7 @@ export function defaultSources() {
   const sources = [
     claudeSource({ roots: [join(CLAUDE_DIR, 'projects')] }),
     codexSource({ roots: [join(CODEX_DIR, 'sessions')] }),
+    agySource({ roots: [join(AGY_DIR(), 'log')] }),
   ];
   if (process.platform === 'darwin') {
     sources.push(claudeDesktopSource({
@@ -463,7 +492,8 @@ export function createWatcher({
       // Strict freshness: a candidate without a parseable timestamp cannot be
       // dated, and dispatching it risks reviving a long-finished session (the
       // offsets can legitimately replay old lines after a file reappears).
-      // Every real transcript/rollout line carries an ISO timestamp.
+      // Every real transcript/rollout line carries an ISO timestamp (agy's
+      // glog lines a local month/day/time, dated from the log file's name).
       const fresh = [];
       for (const c of candidates) {
         if (Number.isFinite(c.timestampMs) && now() - c.timestampMs <= freshnessMs) fresh.push(c);
