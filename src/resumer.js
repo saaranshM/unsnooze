@@ -14,7 +14,7 @@ import {
   CAPTURE_LINES, PANE_SCAN_LINES, RESUME_SESSION_NAME,
   RESET_MARGIN_MS, FALLBACK_RESET_MS, PROBE_INTERVAL_MS, PROBE_MAX_MS,
 } from './config.js';
-import { detectLimit, isBusy, modelRemedy } from './patterns.js';
+import { detectLimit, detectAgentLimit, isBusy, modelRemedy } from './patterns.js';
 import { getAgent } from './agents/index.js';
 import { pendingCodexPrompt } from './agents/codex.js';
 import { parseResetTime, resetAtMs, nextProbeDelayMs } from './time-parser.js';
@@ -135,11 +135,23 @@ function withResumeExtraArgs(resume, agentId) {
 
 const stopEpisodeAt = rec => rec?.bannerAt ?? rec?.detectedAt;
 
+// An adapter that cannot resume a record says so with { refuse: reason }. A
+// throw is treated the same way: dispatch runs inside the resumer loop, and an
+// exception there would stop every agent's resumes, not just this record's.
+function resolveResumeArgs(agent, rec, message, mux) {
+  try {
+    return agent.resumeArgs(rec.sessionId, message, { canType: backendCanType(mux), cwd: rec.cwd });
+  } catch (err) {
+    return { refuse: `${agent.id} cannot build resume arguments: ${err.message}` };
+  }
+}
+
 // Newer non-error parent-context Claude usage proves that a user/provider retry
 // already made progress after this stop. Banner absence alone does not.
-function claudeProgressedAfterStop(rec, agent) {
+function agentProgressedAfterStop(rec, agent) {
   const cutoff = stopEpisodeAt(rec);
-  return agent.id === 'claude' && hasClaudeParentUsageAfter(rec, cutoff);
+  return agent.hasProgressAfter ? agent.hasProgressAfter(rec, cutoff) === true
+    : agent.id === 'claude' && hasClaudeParentUsageAfter(rec, cutoff);
 }
 
 // Compare-and-set for one stop episode, with an applied result for callers
@@ -164,8 +176,8 @@ function transitionStopEpisode(rec, status, extra = {}, {
 // Reconcile durable progress without letting a stale snapshot clear a newer
 // stop episode. A false return means no progress was observed; true means this
 // dispatch must stop, whether the transition applied or the snapshot went stale.
-function finishIfClaudeProgressed(rec, agent) {
-  if (!claudeProgressedAfterStop(rec, agent)) return false;
+function finishIfAgentProgressed(rec, agent) {
+  if (!agentProgressedAfterStop(rec, agent)) return false;
   const cutoff = stopEpisodeAt(rec);
   let applied = false;
   updateState(state => {
@@ -251,7 +263,7 @@ function claimStopForResume(rec, pendingPrompt = null) {
       Object.assign(current, {
         status: 'resuming', lastAttemptAt: now, lastError: null, verifyRetries: 0,
         resumeEpisodeAt: cutoff,
-        // The counterpart to finishIfClaudeProgressed's 'native': this is the
+        // The counterpart to finishIfAgentProgressed's 'native': this is the
         // single point where unsnooze takes ownership of a stop, whether the
         // wake is typed, driven through the menu, or reopened.
         resumedBy: 'unsnooze',
@@ -312,9 +324,9 @@ export async function probeFallback(rec, {
   let bannerAt = rec.bannerAt ?? null;
 
   // Prefer a fresh transcript entry when available (claude).
-  const fromTx = latestRateLimitFromTranscript(rec.cwd, rec.sessionId, {
+  const fromTx = agent.id === 'claude' ? latestRateLimitFromTranscript(rec.cwd, rec.sessionId, {
     now, claudeDir: rec.env?.CLAUDE_CONFIG_DIR,
-  });
+  }) : null;
   if (fromTx) {
     stillLimited = true;
     resetLine = fromTx.resetLine;
@@ -326,10 +338,11 @@ export async function probeFallback(rec, {
       log(`${key}: probe capture failed: ${err.message}`);
       return rescheduleProbe(rec, now);
     }
-    const d = detectLimit(text, PANE_SCAN_LINES, agent.patterns);
+    const d = detectAgentLimit(text, PANE_SCAN_LINES, agent, rec);
     const menu = !!(agent.menu && agent.menu.isPrompt(text, PANE_SCAN_LINES));
     stillLimited = d.hit || menu;
     resetLine = d.hit ? d.resetLine : null;
+    bannerAt = d.bannerAt ?? bannerAt;
   } else {
     // No live signal — treat as still unknown and probe again (or give up
     // at the hard ceiling and let reopen try).
@@ -464,8 +477,8 @@ export async function assessPane(rec, agent, { mux, matchesLease = leaseMatches 
   let text;
   try { text = await mux.capturePane(rec.pane, CAPTURE_LINES); }
   catch (err) { return { alive: true, captureError: err.message }; }
-  const busy = isBusy(text, agent.patterns.busyPatterns);
-  const d = detectLimit(text, PANE_SCAN_LINES, agent.patterns);
+  const busy = isBusy(text, agent.patterns.busyPatterns) || !!agent.isBusy?.(text, rec);
+  const d = detectAgentLimit(text, PANE_SCAN_LINES, agent, rec);
   const menu = !!(agent.menu && agent.menu.isPrompt(text, PANE_SCAN_LINES));
   let cmd = null;
   try { cmd = await mux.paneCurrentCommand?.(rec.pane); }
@@ -501,7 +514,7 @@ export async function planFor(rec, {
     gates.push(`status ${rec.status} — nothing to dispatch`);
     return { ...base, action: 'none' };
   }
-  if (claudeProgressedAfterStop(rec, agent)) {
+  if (agentProgressedAfterStop(rec, agent)) {
     gates.push('newer non-error parent-context usage shows that the session already resumed');
     return { ...base, action: 'none' };
   }
@@ -623,7 +636,11 @@ export async function planFor(rec, {
   const target = await reviveTarget(mux, rec);
   // The same argv reopen() builds: on a backend with no pane the prompt rides
   // in argv, and for codex the command itself changes (`exec resume`).
-  const resume = agent.resumeArgs(rec.sessionId, message, { canType: backendCanType(mux) });
+  const resume = resolveResumeArgs(agent, rec, message, mux);
+  if (resume.refuse) {
+    gates.push(`can't resume: ${resume.refuse} — would mark failed and notify`);
+    return { ...base, action: 'give-up' };
+  }
   return {
     ...base, action: 'reopen', target: { session: target }, message,
     argv: [agent.id, ...withResumeExtraArgs(resume, agent.id)],
@@ -744,7 +761,7 @@ export async function dispatchOne(rec, {
   const agent = getAgent(rec.agent);
   // Cheap early reconciliation; this is repeated after asynchronous pane or
   // multiplexer inspection, immediately before any keystroke/window launch.
-  if (finishIfClaudeProgressed(rec, agent)) return 'already-resumed';
+  if (finishIfAgentProgressed(rec, agent)) return 'already-resumed';
   // Wake-message precedence: per-session (`unsnooze message <id> "..."`) →
   // explicit option → per-agent (`resumeMessages.<id>`) → global. Applies to
   // both the live-pane sendText and the argv reopen path.
@@ -830,7 +847,7 @@ export async function dispatchOne(rec, {
         });
       }
     }
-    return reopen(rec, { mux, resolveMux, agent, resumeMessage, selfCmd, onDelivered: notifyContext });
+    return reopen(rec, { mux, resolveMux, agent, resumeMessage, selfCmd, notifier, onDelivered: notifyContext });
   };
 
   // Live-pane path: classification comes from the shared assessPane (planFor
@@ -845,7 +862,7 @@ export async function dispatchOne(rec, {
     }
     if (a.busy) return 'busy';
     if (a.menu) {
-      if (finishIfClaudeProgressed(rec, agent)) return 'already-resumed';
+      if (finishIfAgentProgressed(rec, agent)) return 'already-resumed';
       if (!a.authorized) return reopenGuarded();
       if (!getConfig('menuAutoAnswer')) return 'held';
       // Menu navigation is an irreversible pane action too. Claim the exact
@@ -867,7 +884,7 @@ export async function dispatchOne(rec, {
     if (a.authorized) {
       // assessPane is asynchronous. Close the final human/provider-resume race
       // after assessment and immediately before the keystroke.
-      if (finishIfClaudeProgressed(rec, agent)) return 'already-resumed';
+      if (finishIfAgentProgressed(rec, agent)) return 'already-resumed';
       if (!claimStopForResume(rec, agent.id === 'codex' ? resumeMessage : null)) return 'stale';
       await mux.sendText(rec.pane, resumeMessage);
       log(`${key}: sent continue via ${rec.mux} ${rec.paneOwner ?? '-'}:${rec.pane}`);
@@ -907,7 +924,7 @@ export function supersedingAnonymousRecord(rec, state = readState()) {
     || (stamp(other) === stamp(rec) && String(other.key) > String(rec.key))) || null;
 }
 
-async function reopen(rec, { mux, resolveMux, agent, resumeMessage, selfCmd, onDelivered = () => {} }) {
+async function reopen(rec, { mux, resolveMux, agent, resumeMessage, selfCmd, notifier = notify, onDelivered = () => {} }) {
   const key = rec.key;
   const cutoff = rec.bannerAt ?? rec.detectedAt;
   // Anonymous records cannot be told apart, so only one of them may revive.
@@ -922,8 +939,17 @@ async function reopen(rec, { mux, resolveMux, agent, resumeMessage, selfCmd, onD
     return 'skipped';
   }
   // A backend with no pane cannot be typed into, so the prompt has to ride in
-  // argv instead. Adapters that already do that (codex, kimi) ignore the flag.
-  const resume = agent.resumeArgs(rec.sessionId, resumeMessage, { canType: backendCanType(mux) });
+  // argv instead. Adapters that always do that (codex, legacy kimi) ignore it.
+  const resume = resolveResumeArgs(agent, rec, resumeMessage, mux);
+  if (resume.refuse) {
+    // Structural: the same launch would be refused the same way next tick.
+    if (!transitionStopEpisode(rec, 'failed', {
+      lastError: resume.refuse, verifyRetries: 0,
+    }, { expect: ['stopped', 'resuming'] })) return 'stale';
+    log(`${key}: reopen refused — ${resume.refuse}`);
+    notifier('unsnooze can\'t resume this one ⚠️', `${rec.cwd}: ${resume.refuse}`, { context: ctxOf(rec), priority: 4 });
+    return 'skipped';
+  }
   const leaseId = createLeaseId();
   const target = await reviveTarget(mux, rec);
   const launchSpec = {
@@ -932,7 +958,7 @@ async function reopen(rec, { mux, resolveMux, agent, resumeMessage, selfCmd, onD
   };
   // reviveTarget can await a multiplexer query. Recheck after it and claim the
   // exact episode immediately before opening a new pane.
-  if (finishIfClaudeProgressed(rec, agent)) return 'already-resumed';
+  if (finishIfAgentProgressed(rec, agent)) return 'already-resumed';
   if (!claimStopForResume(rec)) return 'stale';
   let address;
   try {
@@ -981,7 +1007,7 @@ async function reopen(rec, { mux, resolveMux, agent, resumeMessage, selfCmd, onD
   if (!resume.messageViaPane) { onDelivered(); return 'reopen'; }
 
   // Wait for the TUI to be ready (input prompt visible), then send the message.
-  const outcome = await awaitReadyAndSend(mux, address.pane, agent, resumeMessage);
+  const outcome = await awaitReadyAndSend(mux, address.pane, agent, resumeMessage, { context: rebound });
   if (outcome === 'limit') {
     // Limit hadn't actually reset — the fresh session hit it immediately.
     return 'reopen';
@@ -1005,6 +1031,7 @@ async function reopen(rec, { mux, resolveMux, agent, resumeMessage, selfCmd, onD
 // capturePane-throws-continue, same limit/idle detection.
 export async function awaitReadyAndSend(mux, pane, agent, message, {
   timeoutMs = READY_TIMEOUT_MS,
+  context = null, limitAfterMs = Date.now(),
 } = {}) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
@@ -1012,11 +1039,17 @@ export async function awaitReadyAndSend(mux, pane, agent, message, {
     let text;
     try { text = await mux.capturePane(pane, CAPTURE_LINES); }
     catch { continue; }
-    if ((agent.menu && agent.menu.isPrompt(text, PANE_SCAN_LINES)) || detectLimit(text, PANE_SCAN_LINES, agent.patterns).hit) {
+    const d = context ? detectAgentLimit(text, PANE_SCAN_LINES, agent, context)
+      : detectLimit(text, PANE_SCAN_LINES, agent.patterns);
+    // Restoring a Code conversation restores its old failed turn too. Only
+    // an error after opening the new pane can veto the initial wake prompt.
+    if ((agent.menu && agent.menu.isPrompt(text, PANE_SCAN_LINES))
+      || (d.hit && (d.bannerAt == null || d.bannerAt > limitAfterMs))) {
       return 'limit';
     }
     // The idle input box: a prompt glyph with no busy footer.
-    if (!isBusy(text, agent.patterns.busyPatterns) && agent.patterns.idleRegex.test(text)) {
+    if (!isBusy(text, agent.patterns.busyPatterns) && !agent.isBusy?.(text, context || {})
+      && agent.patterns.idleRegex.test(text)) {
       await mux.sendText(pane, message);
       return 'sent';
     }
@@ -1095,16 +1128,23 @@ export async function verifyOne(key, { resolveMux = resolveRecordMux } = {}) {
     catch (err) { log(`${key}: submit retry failed: ${err.message}`); }
     return 'pending';
   }
-  const d = detectLimit(text, PANE_SCAN_LINES, agent.patterns);
+  const d = detectAgentLimit(text, PANE_SCAN_LINES, agent, rec);
+  // An old error in the wire is not a fresh rejection, and a hidden banner
+  // is not success. Kimi must produce new model output or a new failed turn.
+  if (agent.hasProgressAfter && agent.hasProgressAfter(rec, rec.lastAttemptAt) === false
+    && !(d.hit && d.bannerAt > rec.lastAttemptAt)) {
+    if (agent.isBusy?.(text, rec)) return 'pending';
+    return recordVerifyRetry(rec, 'waiting for model output after wake');
+  }
   if (d.hit || (agent.menu && agent.menu.isPrompt(text, PANE_SCAN_LINES))) {
     // Limit not actually reset — reschedule from the fresh banner.
     // Prefer a dated transcript entry when present so relative/absolute
     // offsets anchor to the banner's own time.
     let resetLine = d.hit ? d.resetLine : null;
-    let bannerAt = null;
-    const fromTx = latestRateLimitFromTranscript(rec.cwd, rec.sessionId, {
+    let bannerAt = d.bannerAt ?? null;
+    const fromTx = agent.id === 'claude' ? latestRateLimitFromTranscript(rec.cwd, rec.sessionId, {
       claudeDir: rec.env?.CLAUDE_CONFIG_DIR,
-    });
+    }) : null;
     if (fromTx) {
       resetLine = fromTx.resetLine ?? resetLine;
       bannerAt = fromTx.timestampMs;
@@ -1342,7 +1382,7 @@ export async function runResumer({
       // Reconcile manual/provider retries before waiting/attempt-cap decisions.
       // dispatchOne repeats this immediately before acting to close the race.
       for (const rec of activeStopped()) {
-        finishIfClaudeProgressed(rec, getAgent(rec.agent));
+        finishIfAgentProgressed(rec, getAgent(rec.agent));
       }
 
       const stopped = activeStopped();
