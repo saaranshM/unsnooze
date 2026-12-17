@@ -30,7 +30,10 @@ import { notify } from './notify.js';
 import { UNSNOOZE_BIN, spawnDetached, pidAlive } from './spawn.js';
 import { restartOnVersionSkew, hasVersionSkew, PKG_VERSION } from './update-check.js';
 import { makeLogger } from './logger.js';
-import { createLeaseId, leaseMatches, paneOwnedByRecord } from './lease.js';
+import {
+  createLeaseId, leaseMatches, paneOwnedByRecord, writeLease, processBirth,
+} from './lease.js';
+import { parsePidAddress } from './multiplexers/headless.js';
 import { autoReapIfEnabled, attachHint } from './reap.js';
 import { tickUsageWarnings } from './usage.js';
 
@@ -962,6 +965,29 @@ async function reopen(rec, { mux, resolveMux, agent, resumeMessage, selfCmd, onD
   const stamper = typeof mux.bind === 'function' ? mux.bind(address.paneOwner ?? usedSession) : mux;
   if (address?.pane && typeof stamper.stampPaneOwner === 'function') {
     try { await stamper.stampPaneOwner(address.pane, leaseId); } catch { /* legacy tmux */ }
+  }
+  // A headless revive is a detached pid with no launcher-side lease (the
+  // launcher writes one only when it has a pane). Without one, `sessions` and
+  // `reap` cannot prove the process is ours, and a stop recorded against it
+  // could be revived a second time beside the running copy. The pid + birth
+  // time is the proof; a recycled pid fails the birth check in leaseMatches.
+  //
+  // Only where the host can report a birth time (linux, darwin). leaseMatches
+  // accepts a birth-less lease on pid liveness alone, and Windows recycles pids
+  // quickly: a revive that exited would then read as still running, and its
+  // stop would be held as 'busy' behind a stranger's process. Without a birth
+  // time the revive stays unowned, exactly as before.
+  if (mux.name === 'headless') {
+    const pid = parsePidAddress(address?.pane);
+    const pidBirth = pid === null ? null : processBirth(pid);
+    if (pidBirth) {
+      try {
+        writeLease({
+          leaseId, mux: 'headless', paneOwner: null, pane: address.pane,
+          agent: agent.id, pid, pidBirth,
+        });
+      } catch (err) { log(`${key}: headless lease write failed: ${err.message}`); }
+    }
   }
   // Persist the session the pane actually lives in, so future joins and attach
   // hints name something the user can really attach to.

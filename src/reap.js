@@ -5,7 +5,8 @@ import { MUX_NAMES, MUX_SESSION_NAME, RESUME_SESSION_NAME } from './config.js';
 import { getMultiplexer } from './multiplexer.js';
 import { readState, updateState } from './state.js';
 import { getConfig } from './settings.js';
-import { paneOwnedByRecord } from './lease.js';
+import { paneOwnedByRecord, leaseMatches, removeLease } from './lease.js';
+import { parsePidAddress } from './multiplexers/headless.js';
 import { ownsSession, forgetSession } from './mux-sessions.js';
 import { attachHint } from './multiplexers/session-name.js';
 import { makeLogger } from './logger.js';
@@ -73,6 +74,14 @@ function dropIfUnchanged(rec) {
   return dropped;
 }
 
+// A tmux lease is removed by the launcher that wrote it when its agent exits.
+// A headless revive's lease is written by the resumer (nothing outlives the
+// detached child to clean it up), so its record's removal takes it along.
+function forgetHeadlessLease(rec) {
+  if (rec?.mux !== 'headless' || !rec.leaseId || !rec.pane) return;
+  try { removeLease(rec, rec.leaseId); } catch { /* best-effort */ }
+}
+
 function restoreFailedClaim(rec) {
   updateState(state => {
     state.paneClosures = (state.paneClosures || []).filter(c => !samePaneGeneration(c, rec));
@@ -112,10 +121,44 @@ function stateClaimsSession(muxName, sessionName) {
   }
 }
 
+// Headless revives have no session registry (multiplexers/headless.js keeps
+// listSessions deliberately absent), so they are listed from state instead:
+// a record whose `pid:N` pane is backed by a lease that still matches a live
+// process (pid + birth time) is a revive unsnooze started and still owns.
+// Grouped by the session name the revive was launched under.
+async function listHeadlessSessions(mux, { matchesLease = leaseMatches } = {}) {
+  const bySession = new Map();
+  for (const rec of Object.values(readState().sessions)) {
+    if (rec?.mux !== 'headless' || !rec.leaseId || parsePidAddress(rec.pane) === null) continue;
+    let live = false;
+    try { live = await matchesLease(rec, { mux }); } catch { live = false; }
+    if (!live) continue;
+    const name = rec.muxSession || rec.pane;
+    if (!bySession.has(name)) bySession.set(name, { panes: [], records: [] });
+    const entry = bySession.get(name);
+    if (!entry.panes.includes(rec.pane)) entry.panes.push(rec.pane);
+    entry.records.push(rec);
+  }
+  return [...bySession].map(([name, { panes, records }]) => ({
+    mux: 'headless',
+    name,
+    exited: false,
+    // No terminal can attach to a detached pid, so "detached" says nothing.
+    attached: null,
+    detached: false,
+    panes,
+    records: records.map(r => ({
+      key: r.key, status: r.status, agent: r.agent, cwd: r.cwd, pane: r.pane,
+    })),
+    attach: attachHint('headless', name),
+  }));
+}
+
 export async function listOwnedSessions({
   muxName = null,
   muxNames = null,
   getMux = name => getMultiplexer(name),
+  matchesLease = leaseMatches,
 } = {}) {
   const names = muxNames || (muxName ? [muxName] : MUX_NAMES);
   const out = [];
@@ -123,6 +166,10 @@ export async function listOwnedSessions({
     let mux;
     try { mux = getMux(name); } catch { continue; }
     if (!mux.available?.()) continue;
+    if (name === 'headless') {
+      try { out.push(...await listHeadlessSessions(mux, { matchesLease })); } catch { /* best-effort */ }
+      continue;
+    }
     if (typeof mux.listSessions !== 'function') continue;
     let sessions = [];
     try { sessions = await mux.listSessions(); } catch { continue; }
@@ -204,7 +251,7 @@ export async function reap({
     } catch { alive = false; }
     if (!alive) {
       actions.push({ kind: 'drop-record', key: rec.key, reason: 'pane already dead' });
-      if (!dryRun) dropIfUnchanged(rec);
+      if (!dryRun && dropIfUnchanged(rec)) forgetHeadlessLease(rec);
       continue;
     }
     // Pane ids get recycled — closing by bare id could kill someone else's
@@ -214,7 +261,7 @@ export async function reap({
     try { owned = await paneOwnedByRecord(rec, { mux }); } catch { owned = null; }
     if (owned === false) {
       actions.push({ kind: 'drop-record', key: rec.key, reason: 'pane recycled — not ours' });
-      if (!dryRun) dropIfUnchanged(rec);
+      if (!dryRun && dropIfUnchanged(rec)) forgetHeadlessLease(rec);
       continue;
     }
     if (owned === null) {
@@ -261,6 +308,7 @@ export async function reap({
     if (!dryRun) {
       try {
         if (typeof mux.closePane === 'function') await mux.closePane(rec.pane);
+        forgetHeadlessLease(rec);
       } catch (err) {
         restoreFailedClaim(rec);
         actions.push({ kind: 'error', key: rec.key, message: err.message });

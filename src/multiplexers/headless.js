@@ -16,6 +16,7 @@
 //   - a "pane" is a pid. That is the whole address space.
 //   - there is no session registry, so listSessions() is absent and reap's
 //     session sweep skips headless rather than claiming to own anything.
+//     `unsnooze sessions` lists live revives from state + their pid lease.
 
 import { spawn } from 'node:child_process';
 import {
@@ -290,8 +291,9 @@ export function createHeadless({
 
     // Deliberately absent: listSessions, listSessionPanes, sessionExists,
     // deleteSession, stampPaneOwner, paneOwnerStamp, clientTtys, paneTty.
-    // reap.listOwnedSessions() skips a backend without listSessions, and
-    // identity falls back to the lease (src/lease.js) without a pane stamp.
+    // reap.listOwnedSessions() lists headless revives from state instead,
+    // each backed by the pid + birth lease the resumer writes at reopen, and
+    // identity falls back to that lease (src/lease.js) without a pane stamp.
     // Adding no-op versions would make headless *claim* ownership it cannot
     // prove, which is exactly what reap is written to refuse.
   };

@@ -27,6 +27,8 @@ const { dispatchOne, verifyOne } = await import('../src/resumer.js');
 const { upsertSession, readState } = await import('../src/state.js');
 const { createHeadless } = await import('../src/multiplexers/headless.js');
 const { RESUME_SESSION_NAME } = await import('../src/config.js');
+const { readLease, writeLease, processBirth } = await import('../src/lease.js');
+const { listOwnedSessions } = await import('../src/reap.js');
 
 after(() => rmSync(DIR, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }));
 
@@ -201,4 +203,109 @@ test('a codex revive refused because Desktop owns the thread fails at once, with
   assert.equal(cur.status, 'failed', 'a structural refusal is not retried');
   assert.equal(cur.attempts, 1);
   assert.match(cur.lastError, /open in another Codex process/);
+});
+
+// #55: a headless revive gets an ownership record (a pid lease with its birth
+// time), so `sessions` can list it and `reap` can close it.
+function killGroup(pid) {
+  try { process.kill(-pid, 'SIGKILL'); } catch { /* gone */ }
+  try { process.kill(pid, 'SIGKILL'); } catch { /* gone */ }
+}
+
+async function waitFor(pred, { timeoutMs = 10_000 } = {}) {
+  const until = Date.now() + timeoutMs;
+  while (Date.now() < until) {
+    if (await pred()) return true;
+    await new Promise(r => setTimeout(r, 25));
+  }
+  return false;
+}
+
+function longRunningShim(name, spawnsLog) {
+  const shim = join(DIR, name);
+  writeFileSync(shim, `#!/bin/sh\necho spawned >> "${spawnsLog}"\nexec sleep 30\n`);
+  chmodSync(shim, 0o755);
+  return shim;
+}
+
+function spawnCount(path) {
+  return existsSync(path) ? readFileSync(path, 'utf-8').split('\n').filter(Boolean).length : 0;
+}
+
+test('a headless revive writes a pid lease and shows up in `unsnooze sessions`', async () => {
+  const spawns = join(DIR, 'spawns-lease.txt');
+  const shim = longRunningShim('long-launcher.sh', spawns);
+  const rec = seed({ sessionId: '00000000-0000-4000-8000-00000000lea5' });
+  const mux = createHeadless({ logDir: join(DIR, 'logs'), env: {} });
+  assert.equal(await dispatchOne(rec, { mux, resolveMux: () => mux, selfCmd: [shim] }), 'reopen');
+  const cur = readState().sessions[rec.key];
+  const pid = Number(cur.pane.slice('pid:'.length));
+  try {
+    const lease = readLease(cur, cur.leaseId);
+    assert.ok(lease, 'the resumer wrote a lease for the detached revive');
+    assert.deepEqual(
+      { mux: lease.mux, paneOwner: lease.paneOwner, pane: lease.pane, agent: lease.agent, pid: lease.pid },
+      { mux: 'headless', paneOwner: null, pane: cur.pane, agent: 'claude', pid });
+    assert.ok(lease.pidBirth, 'with the birth time that exposes a recycled pid');
+
+    const owned = await listOwnedSessions({ muxNames: ['headless'], getMux: () => mux });
+    const row = owned.find(s => s.panes.includes(cur.pane));
+    assert.ok(row, `listed: ${JSON.stringify(owned)}`);
+    assert.equal(row.records[0].key, rec.key);
+  } finally {
+    killGroup(pid);
+  }
+});
+
+// The behaviour change that comes with ownership: a stop recorded against a
+// revive that is still running is held as busy instead of starting a second
+// copy of the same conversation beside it.
+test('a stop on a still-running owned headless revive is busy — no second copy', async () => {
+  const spawns = join(DIR, 'spawns-busy.txt');
+  const shim = longRunningShim('long-launcher-2.sh', spawns);
+  const rec = seed({ sessionId: '00000000-0000-4000-8000-00000000b005' });
+  const mux = createHeadless({ logDir: join(DIR, 'logs'), env: {} });
+  assert.equal(await dispatchOne(rec, { mux, resolveMux: () => mux, selfCmd: [shim] }), 'reopen');
+  assert.ok(await waitFor(() => spawnCount(spawns) === 1));
+  let cur = readState().sessions[rec.key];
+  const pid = Number(cur.pane.slice('pid:'.length));
+  try {
+    // The verify pass sends a revive back to 'stopped' keeping its pane.
+    const { updateState } = await import('../src/state.js');
+    updateState(state => {
+      Object.assign(state.sessions[rec.key], { status: 'stopped', resetAt: Date.now() - 1000, resumeEpisodeAt: null });
+      return state;
+    });
+    cur = readState().sessions[rec.key];
+    assert.equal(await dispatchOne(cur, { mux, resolveMux: () => mux, selfCmd: [shim] }), 'busy');
+    await new Promise(r => setTimeout(r, 200));
+    assert.equal(spawnCount(spawns), 1, 'nothing new was started');
+    assert.equal(readState().sessions[rec.key].status, 'stopped');
+
+    // A recycled pid (same number, different birth) is not ours: reopen as before.
+    writeLease({ ...readLease(cur, cur.leaseId), pidBirth: 'Thu Jan  1 00:00:00 1970' });
+    const again = await dispatchOne(readState().sessions[rec.key], { mux, resolveMux: () => mux, selfCmd: [shim] });
+    assert.equal(again, 'reopen');
+    assert.ok(await waitFor(() => spawnCount(spawns) === 2));
+    killGroup(Number(readState().sessions[rec.key].pane.slice('pid:'.length)));
+  } finally {
+    killGroup(pid);
+  }
+});
+
+test('a dead headless revive is not busy: the next stop reopens', async () => {
+  const shim = join(DIR, 'quick-launcher.sh');
+  writeFileSync(shim, '#!/bin/sh\nexit 0\n');
+  chmodSync(shim, 0o755);
+  const rec = seed({ sessionId: '00000000-0000-4000-8000-00000000dea0' });
+  const mux = createHeadless({ logDir: join(DIR, 'logs'), env: {} });
+  assert.equal(await dispatchOne(rec, { mux, resolveMux: () => mux, selfCmd: [shim] }), 'reopen');
+  const cur = readState().sessions[rec.key];
+  assert.equal((await waitForOutcome(mux, cur.pane))?.exited, true);
+  const { updateState } = await import('../src/state.js');
+  updateState(state => {
+    Object.assign(state.sessions[rec.key], { status: 'stopped', resetAt: Date.now() - 1000, resumeEpisodeAt: null });
+    return state;
+  });
+  assert.equal(await dispatchOne(readState().sessions[rec.key], { mux, resolveMux: () => mux, selfCmd: [shim] }), 'reopen');
 });
