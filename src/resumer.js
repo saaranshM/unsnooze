@@ -135,6 +135,17 @@ function withResumeExtraArgs(resume, agentId) {
 
 const stopEpisodeAt = rec => rec?.bannerAt ?? rec?.detectedAt;
 
+// An adapter that cannot resume a record says so with { refuse: reason }. A
+// throw is treated the same way: dispatch runs inside the resumer loop, and an
+// exception there would stop every agent's resumes, not just this record's.
+function resolveResumeArgs(agent, rec, message, mux) {
+  try {
+    return agent.resumeArgs(rec.sessionId, message, { canType: backendCanType(mux), cwd: rec.cwd });
+  } catch (err) {
+    return { refuse: `${agent.id} cannot build resume arguments: ${err.message}` };
+  }
+}
+
 // Newer non-error parent-context Claude usage proves that a user/provider retry
 // already made progress after this stop. Banner absence alone does not.
 function agentProgressedAfterStop(rec, agent) {
@@ -367,25 +378,6 @@ export async function probeFallback(rec, {
   return rescheduleProbe(rec, now);
 }
 
-// Refresh provider clocks before checking whether a stop is due. Waiting for
-// the old fallback probe first would retain the very 15/30/60-minute drift
-// this information is meant to eliminate. Preview stays read-only/offline.
-export async function refreshProviderReset(rec, {
-  reader = getAgent(rec.agent).quotaReset, now = Date.now(), marginMs = RESET_MARGIN_MS,
-} = {}) {
-  if (!reader || rec.status !== 'stopped' || rec.manual) return false;
-  let quota;
-  try { quota = await reader(rec); } catch { return false; }
-  if (!quota || typeof quota.available !== 'boolean' || !Number.isFinite(quota.resetAt)) return false;
-  const resetAt = quota.available ? now : quota.resetAt + marginMs;
-  return transitionStopEpisode(rec, 'stopped', {
-    resetAt, resetSource: 'absolute', resetDetail: 'kimi-usage-api',
-    quotaResetAt: quota.available ? null : quota.resetAt,
-    quotaCheckedAt: quota.observedAt ?? now,
-    limitType: quota.limitType || rec.limitType, probeCount: 0,
-  }, { expect: ['stopped'] });
-}
-
 function rescheduleProbe(rec, now = Date.now()) {
   const key = rec.key;
   const probeCount = rec.probeCount || 0;
@@ -485,8 +477,7 @@ export async function assessPane(rec, agent, { mux, matchesLease = leaseMatches 
   let text;
   try { text = await mux.capturePane(rec.pane, CAPTURE_LINES); }
   catch (err) { return { alive: true, captureError: err.message }; }
-  const inMode = !!(await mux.paneInMode?.(rec.pane));
-  const busy = inMode || isBusy(text, agent.patterns.busyPatterns) || !!agent.isBusy?.(text, rec);
+  const busy = isBusy(text, agent.patterns.busyPatterns) || !!agent.isBusy?.(text, rec);
   const d = detectAgentLimit(text, PANE_SCAN_LINES, agent, rec);
   const menu = !!(agent.menu && agent.menu.isPrompt(text, PANE_SCAN_LINES));
   let cmd = null;
@@ -502,7 +493,7 @@ export async function assessPane(rec, agent, { mux, matchesLease = leaseMatches 
   const leased = await matchesLease(rec, { mux });
   const owned = identity !== false && (leased || agent.isForegroundCommand(cmd));
   const authorized = owned && contentOwned;
-  return { alive: true, text, busy, inMode, d, menu, cmd, contentOwned, identity, leased, owned, authorized };
+  return { alive: true, text, busy, d, menu, cmd, contentOwned, identity, leased, owned, authorized };
 }
 
 // Dry-run: what WOULD dispatch do with this record right now, and why.
@@ -545,7 +536,6 @@ export async function planFor(rec, {
     return { ...base, action: 'held' };
   }
   const isProbe = rec.resetSource === 'fallback' && !rec.manual;
-  if (rec.resetDetail === 'kimi-usage-api') gates.push('reset checked against the Kimi usage API');
   if ((rec.resetAt || 0) > now) {
     gates.push(`not due — ${isProbe ? 'next probe' : 'resets'} ${new Date(rec.resetAt).toLocaleString()}`);
     if (isProbe) gates.push('reset time unknown — cheap pane probes stand in for a schedule');
@@ -590,8 +580,7 @@ export async function planFor(rec, {
       return { ...base, action: 'retry', target: { pane: rec.pane } };
     }
     if (a.busy) {
-      gates.push(a.inMode ? 'pane is in scrollback — leave copy mode (q) before resuming'
-        : 'agent is mid-work (busy footer) — dispatch defers, never interrupts');
+      gates.push('agent is mid-work (busy footer) — dispatch defers, never interrupts');
       return { ...base, action: 'busy', target: { pane: rec.pane } };
     }
     if (a.menu && a.authorized) {
@@ -647,7 +636,11 @@ export async function planFor(rec, {
   const target = await reviveTarget(mux, rec);
   // The same argv reopen() builds: on a backend with no pane the prompt rides
   // in argv, and for codex the command itself changes (`exec resume`).
-  const resume = agent.resumeArgs(rec.sessionId, message, { canType: backendCanType(mux), cwd: rec.cwd });
+  const resume = resolveResumeArgs(agent, rec, message, mux);
+  if (resume.refuse) {
+    gates.push(`can't resume: ${resume.refuse} — would mark failed and notify`);
+    return { ...base, action: 'give-up' };
+  }
   return {
     ...base, action: 'reopen', target: { session: target }, message,
     argv: [agent.id, ...withResumeExtraArgs(resume, agent.id)],
@@ -854,7 +847,7 @@ export async function dispatchOne(rec, {
         });
       }
     }
-    return reopen(rec, { mux, resolveMux, agent, resumeMessage, selfCmd, onDelivered: notifyContext });
+    return reopen(rec, { mux, resolveMux, agent, resumeMessage, selfCmd, notifier, onDelivered: notifyContext });
   };
 
   // Live-pane path: classification comes from the shared assessPane (planFor
@@ -931,7 +924,7 @@ export function supersedingAnonymousRecord(rec, state = readState()) {
     || (stamp(other) === stamp(rec) && String(other.key) > String(rec.key))) || null;
 }
 
-async function reopen(rec, { mux, resolveMux, agent, resumeMessage, selfCmd, onDelivered = () => {} }) {
+async function reopen(rec, { mux, resolveMux, agent, resumeMessage, selfCmd, notifier = notify, onDelivered = () => {} }) {
   const key = rec.key;
   const cutoff = rec.bannerAt ?? rec.detectedAt;
   // Anonymous records cannot be told apart, so only one of them may revive.
@@ -946,8 +939,17 @@ async function reopen(rec, { mux, resolveMux, agent, resumeMessage, selfCmd, onD
     return 'skipped';
   }
   // A backend with no pane cannot be typed into, so the prompt has to ride in
-  // argv instead. Adapters that already do that (codex, kimi) ignore the flag.
-  const resume = agent.resumeArgs(rec.sessionId, resumeMessage, { canType: backendCanType(mux), cwd: rec.cwd });
+  // argv instead. Adapters that always do that (codex, legacy kimi) ignore it.
+  const resume = resolveResumeArgs(agent, rec, resumeMessage, mux);
+  if (resume.refuse) {
+    // Structural: the same launch would be refused the same way next tick.
+    if (!transitionStopEpisode(rec, 'failed', {
+      lastError: resume.refuse, verifyRetries: 0,
+    }, { expect: ['stopped', 'resuming'] })) return 'stale';
+    log(`${key}: reopen refused — ${resume.refuse}`);
+    notifier('unsnooze can\'t resume this one ⚠️', `${rec.cwd}: ${resume.refuse}`, { context: ctxOf(rec), priority: 4 });
+    return 'skipped';
+  }
   const leaseId = createLeaseId();
   const target = await reviveTarget(mux, rec);
   const launchSpec = {
@@ -1046,7 +1048,7 @@ export async function awaitReadyAndSend(mux, pane, agent, message, {
       return 'limit';
     }
     // The idle input box: a prompt glyph with no busy footer.
-    if (!(await mux.paneInMode?.(pane)) && !isBusy(text, agent.patterns.busyPatterns) && !agent.isBusy?.(text, context || {})
+    if (!isBusy(text, agent.patterns.busyPatterns) && !agent.isBusy?.(text, context || {})
       && agent.patterns.idleRegex.test(text)) {
       await mux.sendText(pane, message);
       return 'sent';
@@ -1380,8 +1382,7 @@ export async function runResumer({
       // Reconcile manual/provider retries before waiting/attempt-cap decisions.
       // dispatchOne repeats this immediately before acting to close the race.
       for (const rec of activeStopped()) {
-        const agent = getAgent(rec.agent);
-        if (!finishIfAgentProgressed(rec, agent)) await refreshProviderReset(rec, { reader: agent.quotaReset });
+        finishIfAgentProgressed(rec, getAgent(rec.agent));
       }
 
       const stopped = activeStopped();

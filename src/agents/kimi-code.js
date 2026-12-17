@@ -56,7 +56,9 @@ export function parseCodeEvent(entry) {
       && (entry.error?.code === 'provider.api_error' || entry.error?.details?.statusCode === 429);
     return { at, kind: 'end', limit: quota ? {
       hit: true,
-      limitType: /5[- ]hour/i.test(message) ? '5h' : /weekly/i.test(message) ? 'weekly' : 'monthly',
+      // Anything else (a bare rate_limit_reached_error, a monthly cap) has no
+      // limit type the scheduler knows: 'unknown' takes the fallback + probes.
+      limitType: /5[- ]hour/i.test(message) ? '5h' : /weekly/i.test(message) ? 'weekly' : 'unknown',
       resetLine: message, bannerAt: at,
     } : null };
   }

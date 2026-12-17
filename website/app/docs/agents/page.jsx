@@ -70,13 +70,25 @@ export default function AgentsDocsPage() {
                 self-correct on verify. Dead sessions revive via <C>qwen --resume &lt;id&gt;</C>,
                 with ids from the <C>*.runtime.json</C> sidecars qwen writes for exactly this.</p>
 
-              <h3>Kimi CLI (Moonshot) <em>— experimental</em></h3>
-              <p>Kimi retries a 429 three times within seconds, then stops with a red{' '}
+              <h3>Kimi Code / Kimi CLI (Moonshot) <em>— experimental</em></h3>
+              <p>Kimi Code 2.x and the legacy Python Kimi CLI both run as <C>kimi</C>, with different
+                session formats. For Kimi Code, unsnooze reads <C>~/.kimi-code</C>: the workspace map,
+                each <C>session_&lt;uuid&gt;</C> state file, and the main agent's{' '}
+                <C>agents/main/wire.jsonl</C>. A failed turn with{' '}
+                <C>429 You've reached your 5-hour usage limit</C> (or weekly) is the stop, and later
+                model output is the proof it resumed, so the stop is still caught when the{' '}
+                <C>/usage</C> panel hides the banner. Subagent failures and quoted errors don't count.
+                When two terminals share a directory, the session lock's PID picks the right one.
+                Dead sessions revive via <C>kimi --session &lt;id&gt;</C> (headless adds{' '}
+                <C>--prompt</C>). If that session has been archived or deleted, unsnooze marks the
+                stop failed and notifies you rather than continuing a different conversation.{' '}
+                <C>UNSNOOZE_KIMI_CODE_DIR</C> overrides the data directory.</p>
+              <p>The legacy CLI retries a 429 three times within seconds, then stops with a red{' '}
                 <C>LLM provider error: Error code: 429 … rate_limit_reached_error</C> line — that is
-                the detection anchor. The 429 carries no reset time (5-hour fallback plus verify).
-                Dead sessions revive via <C>kimi -r &lt;id&gt; -p "&lt;message&gt;"</C>; because kimi
-                silently starts a <em>new</em> session for an unknown id, the id is checked on disk
-                first, with <C>--continue</C> otherwise. <C>Membership expired</C> (402) only
+                the detection anchor. Neither version's 429 carries a reset time (5-hour fallback plus
+                verify). Legacy sessions revive via <C>kimi -r &lt;id&gt; -p "&lt;message&gt;"</C>;
+                because it silently starts a <em>new</em> session for an unknown id, the id is checked
+                on disk first, with <C>--continue</C> otherwise. <C>Membership expired</C> (402) only
                 notifies.</p>
 
               <h3>OpenCode <em>— experimental</em></h3>

@@ -18,7 +18,6 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { codeSession, codeDetection, hasCodeProgressAfter, readCodeState } from './kimi-code.js';
-import { quotaReset } from './kimi-quota.js';
 
 const KIMI_DIR = () => process.env.UNSNOOZE_KIMI_DIR || join(homedir(), '.kimi');
 
@@ -118,7 +117,6 @@ export default {
   patterns,
   detectLimit: codeDetection,
   hasProgressAfter: hasCodeProgressAfter,
-  quotaReset,
   isBusy(_text, rec) { return readCodeState(rec)?.busy || false; },
   menu: null,
   // `kimi -r <id> -p "<msg>"` carries the prompt in argv. Guard: a missing id
@@ -132,8 +130,14 @@ export default {
         messageViaPane: canType,
       };
     }
-    // Never silently continue a different conversation for a missing Code id.
-    if (sessionId?.startsWith('session_')) throw new Error('Kimi Code session not found; refusing to resume another conversation');
+    // Never silently continue a different conversation for a missing Code id
+    // (archived, deleted, or UNSNOOZE_KIMI_DIR set without
+    // UNSNOOZE_KIMI_CODE_DIR). Refuse structurally rather than throw: the
+    // resumer marks this one record failed and keeps going for every agent.
+    if (sessionId?.startsWith('session_')) {
+      return { refuse: `Kimi Code session ${sessionId} not found (archived or deleted?)`
+        + ' — not continuing a different conversation; resume it by hand' };
+    }
     const valid = sessionId && sessionExists(sessionId, KIMI_DIR());
     return {
       args: valid ? ['-r', sessionId, '-p', message] : ['--continue', '-p', message],

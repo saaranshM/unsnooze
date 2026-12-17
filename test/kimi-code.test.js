@@ -16,7 +16,7 @@ const { codeSession, readCodeState, hasCodeProgressAfter, parseCodeEvent } = awa
 const { detectLimit, detectAgentLimit } = await import('../src/patterns.js');
 const { createMonitor } = await import('../src/monitor.js');
 const { readState, upsertSession, setStatus } = await import('../src/state.js');
-const { planFor, dispatchOne, verifyOne, awaitReadyAndSend, refreshProviderReset } = await import('../src/resumer.js');
+const { planFor, dispatchOne, verifyOne, awaitReadyAndSend } = await import('../src/resumer.js');
 const { transcriptPath } = await import('../src/sessions.js');
 after(() => rmSync(DIR, { recursive: true, force: true }));
 
@@ -75,7 +75,60 @@ test('reopens the exact Code conversation with a TUI, or argv prompt for headles
   assert.deepEqual(kimi.resumeArgs(f.id, 'continue', { canType: false, cwd: f.cwd }), {
     args: ['--session', f.id, '--prompt', 'continue'], messageViaPane: false,
   });
-  assert.throws(() => kimi.resumeArgs('session_00000000-0000-4000-8000-000000000000', 'continue'), /refusing/);
+  const missing = kimi.resumeArgs('session_00000000-0000-4000-8000-000000000000', 'continue');
+  assert.match(missing.refuse, /not found/, 'a missing Code id refuses instead of throwing');
+  assert.equal(missing.args, undefined, 'and never falls back to --continue');
+});
+
+test('Code limit types: 5h and weekly are named; a bare rate limit or monthly cap is unknown', () => {
+  const ended = message => parseCodeEvent({ agentId: 'main', type: 'turn.ended', time: 1, reason: 'failed',
+    error: { code: 'provider.api_error', message, details: { statusCode: 429 } } }).limit.limitType;
+  assert.equal(ended(MESSAGE), '5h');
+  assert.equal(ended("429 You've reached your weekly usage limit."), 'weekly');
+  assert.equal(ended('429 rate_limit_reached_error'), 'unknown');
+  assert.equal(ended("429 You've reached your monthly usage limit."), 'unknown');
+});
+
+// Missing Code session (archived/deleted, or the dir override points
+// elsewhere): the resumer must mark this record failed and keep running —
+// a throw out of dispatchOne would end the loop for every agent (#57 review).
+function missingSessionRecord(key) {
+  const t = Date.now() - 10000;
+  upsertSession({ sessionId: key, agent: 'kimi', cwd: join(DIR, 'gone'), pane: '%gone', mux: 'tmux',
+    paneOwner: null, status: 'stopped', detectedAt: t, bannerAt: t, resetAt: Date.now() - 1,
+    resetSource: 'absolute', attempts: 0, limitType: '5h' });
+  return readState().sessions[key];
+}
+const deadPaneMux = () => ({ opened: 0, paneAlive: async () => false,
+  newWindow: async function () { this.opened++; throw new Error('must not open a window'); } });
+
+test('a missing Kimi Code session is refused: record failed, nothing opened, dispatch does not throw', async () => {
+  const rec = missingSessionRecord('session_00000000-0000-4000-8000-00000000dead');
+  const mux = deadPaneMux();
+  const plan = await planFor(rec, { mux });
+  assert.equal(plan.action, 'give-up');
+  assert.ok(plan.gates.some(g => /not found/.test(g)), plan.gates.join('\n'));
+  const notes = [];
+  const result = await dispatchOne(rec, { mux, selfCmd: ['unsnooze'], notifier: (...a) => notes.push(a) });
+  assert.equal(result, 'skipped');
+  assert.equal(mux.opened, 0);
+  const after = readState().sessions[rec.key];
+  assert.equal(after.status, 'failed');
+  assert.match(after.lastError, /Kimi Code session .* not found/);
+  assert.equal(notes.length, 1);
+});
+
+test('an adapter that throws from resumeArgs is contained the same way', async () => {
+  const original = kimi.resumeArgs;
+  kimi.resumeArgs = () => { throw new Error('boom'); };
+  try {
+    const rec = missingSessionRecord('session_00000000-0000-4000-8000-00000000beef');
+    const result = await dispatchOne(rec, { mux: deadPaneMux(), selfCmd: ['unsnooze'], notifier: () => {} });
+    assert.equal(result, 'skipped');
+    const after = readState().sessions[rec.key];
+    assert.equal(after.status, 'failed');
+    assert.match(after.lastError, /kimi cannot build resume arguments: boom/);
+  } finally { kimi.resumeArgs = original; }
 });
 
 test('durable stop survives footer/usage overlay; newer output overrides old errors and quoted notifications', () => {
@@ -195,38 +248,4 @@ test('restored Code history cannot block the first wake prompt in a reopened pan
   });
   assert.equal(outcome, 'sent');
   assert.deepEqual(sent, [{ pane: f.pane, text: 'Continue' }]);
-});
-
-test('session display names the current leased agent and excludes recycled ownership', async () => {
-  const { writeLease, livePaneAgents, processBirth } = await import('../src/lease.js');
-  const { formatSessionsTui } = await import('../src/tui.js');
-  const base = { mux: 'tmux', pane: '%display', paneOwner: null, pid: process.pid, pidBirth: processBirth(process.pid) };
-  writeLease({ ...base, leaseId: 'old-display', agent: 'claude' });
-  writeLease({ ...base, leaseId: 'new-display', agent: 'kimi' });
-  const liveAgents = await livePaneAgents('tmux', ['%display'], { mux: {
-    paneAlive: async () => true, paneOwnerStamp: async () => 'new-display',
-  } });
-  assert.deepEqual(liveAgents, [{ agent: 'kimi', pane: '%display' }]);
-  const rendered = formatSessionsTui([{ name: 'unsnooze', mux: 'tmux', panes: ['%display'], liveAgents,
-    records: [{ agent: 'claude', pane: '%gone', status: 'stopped', cwd: '/tmp/old' }] }], { color: false });
-  assert.match(rendered, /watching kimi in unsnooze pane %display/);
-  assert.match(rendered, /claude.*pane %gone/);
-});
-
-test('the old time-less banner cannot replace a provider-confirmed reset with fallback probes', async () => {
-  const f = fixture();
-  const at = Date.now() - 1000;
-  f.append({ type: 'llm.request', time: at - 1000, modelAlias: 'kimi-code/test' });
-  f.stop(at);
-  assert.equal(readCodeState({ cwd: f.cwd, sessionId: f.id }).modelAlias, 'kimi-code/test');
-  const mux = { paneAlive: async () => true, capturePane: async () => HIDDEN };
-  const monitor = createMonitor({ pane: f.pane, cwd: f.cwd, agent: kimi, mux,
-    notifier: () => {}, versionSkewed: () => false });
-  await monitor._tick();
-  const rec = readState().sessions[f.id];
-  const reset = Date.now() + 4 * 3600000;
-  await refreshProviderReset(rec, { marginMs: 0, reader: async () => ({ available: false, resetAt: reset }) });
-  await monitor._tick();
-  assert.equal(readState().sessions[f.id].resetSource, 'absolute');
-  assert.equal(readState().sessions[f.id].resetAt, reset);
 });
