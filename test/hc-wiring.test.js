@@ -40,6 +40,10 @@ test('a multiplexer started inside a herdr-core tab wins over the tab', () => {
   assert.equal(resolve({ HC_TERMINAL_ID: 't1c', HERDR_ENV: '1' }), 'herdr');
 });
 
+test('a cmux surface wins over the herdr-core tab it inherited', () => {
+  assert.equal(resolve({ HC_TERMINAL_ID: 't1c', CMUX_SOCKET_PATH: '/tmp/cmux.sock' }), 'cmux');
+});
+
 // A daemon or resumer started from a Herdr tab inherits the tab's variables.
 // Kept, every stop it learned from a transcript would be recorded as hc and
 // revived in a background terminal no Herdr window shows.
