@@ -127,6 +127,26 @@ test('agy resume args use --conversation=<id>, --continue without one', () => {
   assert.deepEqual(noId.args, ['--continue']);
 });
 
+// #69: on the headless backend there is no pane, so typing the prompt into the
+// TUI can never succeed — it rides in argv through print mode instead.
+test('agy resumes headless through -p print mode, never the pane', () => {
+  const id = '9f1c2d3e-4b5a-4c6d-8e7f-0a1b2c3d4e5f';
+  const headless = agy.resumeArgs(id, 'continue', { canType: false });
+  assert.deepEqual(headless.args, [`--conversation=${id}`, '-p', 'continue']);
+  assert.equal(headless.messageViaPane, false);
+  // resumeExtraArgs land before -p, so they stay flags and not prompt text.
+  assert.equal(headless.extraArgsAt, 1);
+
+  const latest = agy.resumeArgs(null, 'continue', { canType: false });
+  assert.deepEqual(latest.args, ['--continue', '-p', 'continue']);
+  assert.equal(latest.messageViaPane, false);
+
+  // A real pane keeps the typed-prompt path unchanged.
+  const pane = agy.resumeArgs(id, 'continue', { canType: true });
+  assert.deepEqual(pane.args, [`--conversation=${id}`]);
+  assert.equal(pane.messageViaPane, true);
+});
+
 test('agy foreground command check', () => {
   assert.equal(agy.isForegroundCommand('agy'), true);
   assert.equal(agy.isForegroundCommand('node'), true);
