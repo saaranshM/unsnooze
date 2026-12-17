@@ -130,6 +130,7 @@ test('agy resume args use --conversation=<id>, --continue without one', () => {
 test('agy foreground command check', () => {
   assert.equal(agy.isForegroundCommand('agy'), true);
   assert.equal(agy.isForegroundCommand('node'), true);
+  assert.equal(agy.isForegroundCommand('antigravity'), true);   // Homebrew cask binary (#69)
   assert.equal(agy.isForegroundCommand('zsh'), false);
 });
 
