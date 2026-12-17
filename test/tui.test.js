@@ -9,6 +9,8 @@ import {
   formatStatusTui,
   formatUsageTui,
   formatSessionsTui,
+  sessionFlag,
+  clientCount,
   formatDoctorTui,
   formatPreviewTui,
   countdownPct,
@@ -104,4 +106,28 @@ test('formatSessionsTui / doctor / preview empty states', () => {
     status: 'stopped', id: 'abc', agent: 'claude', cwd: '/t',
     verb: 'would TYPE', gates: ['idle'],
   }], { color: false }), /would TYPE/);
+});
+
+test('formatSessionsTui shows live / DETACHED / EXITED and a clients column', () => {
+  const text = formatSessionsTui([
+    { mux: 'tmux', name: 'unsnooze', exited: false, attached: 1, detached: false, panes: ['%1'], records: [], attach: 'tmux attach -t unsnooze' },
+    { mux: 'tmux', name: 'unsnooze-2', exited: false, attached: 0, detached: true, panes: ['%4'], records: [], attach: 'tmux attach -t unsnooze-2' },
+    { mux: 'zellij', name: 'unsnooze-3', exited: true, attached: null, detached: false, panes: [], records: [], attach: 'zellij attach unsnooze-3' },
+  ], { color: false });
+  assert.match(text, /clients/);
+  assert.match(text, /live/);
+  assert.match(text, /DETACHED/);
+  assert.match(text, /EXITED/);
+  const zellijRow = text.split('\n').find(l => l.includes('unsnooze-3'));
+  assert.match(zellijRow, /\?/, 'a backend that cannot count clients shows ?, never 0');
+});
+
+test('sessionFlag / clientCount', () => {
+  assert.equal(sessionFlag({ exited: true, detached: true }), 'EXITED');
+  assert.equal(sessionFlag({ exited: false, detached: true }), 'DETACHED');
+  assert.equal(sessionFlag({ exited: false, detached: false }), 'live');
+  assert.equal(clientCount({ attached: 0 }), '0');
+  assert.equal(clientCount({ attached: 3 }), '3');
+  assert.equal(clientCount({ attached: null }), '?');
+  assert.equal(clientCount({}), '?');
 });

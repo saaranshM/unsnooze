@@ -2,6 +2,7 @@ import React from 'react';
 import { Box, Text } from 'ink';
 import { theme } from '../theme.js';
 import { Clickable } from '../mouse.js';
+import { clientCount } from '../../tui.js';
 
 const h = React.createElement;
 
@@ -17,9 +18,11 @@ export function SessionsTab({ data, selected = 0, onSelect } = {}) {
       return h(Clickable, { key: s.name + s.mux, onClick: () => onSelect?.(i), flexDirection: 'column', marginBottom: 1 },
         h(Text, null,
           h(Text, { color: theme.accent, bold: true }, sel ? '❯ ' : '  '),
-          h(Text, { color: s.exited ? theme.muted : theme.ok }, s.exited ? '○ exited' : '● live  '),
+          s.exited ? h(Text, { color: theme.muted }, '○ exited  ')
+            : s.detached ? h(Text, { color: theme.warn }, '◐ detached')
+              : h(Text, { color: theme.ok }, '● live    '),
           h(Text, { color: theme.bright, bold: sel }, ` ${s.name}`),
-          h(Text, { color: theme.muted }, `  (${s.mux})`),
+          h(Text, { color: theme.muted }, `  (${s.mux})  clients: ${clientCount(s)}`),
         ),
         h(Text, { color: theme.muted }, `    panes: ${s.panes?.length ? s.panes.join(', ') : '(none)'}`),
         s.attach ? h(Text, { color: theme.info }, `    attach: ${s.attach}`) : null,

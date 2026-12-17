@@ -112,12 +112,16 @@ function stateClaimsSession(muxName, sessionName) {
   }
 }
 
-export async function listOwnedSessions({ muxName = null } = {}) {
-  const names = muxName ? [muxName] : MUX_NAMES;
+export async function listOwnedSessions({
+  muxName = null,
+  muxNames = null,
+  getMux = name => getMultiplexer(name),
+} = {}) {
+  const names = muxNames || (muxName ? [muxName] : MUX_NAMES);
   const out = [];
   for (const name of names) {
     let mux;
-    try { mux = getMultiplexer(name); } catch { continue; }
+    try { mux = getMux(name); } catch { continue; }
     if (!mux.available?.()) continue;
     if (typeof mux.listSessions !== 'function') continue;
     let sessions = [];
@@ -135,10 +139,16 @@ export async function listOwnedSessions({ muxName = null } = {}) {
       const records = Object.values(readState().sessions).filter(s =>
         (s.muxSession === row.name || s.paneOwner === row.name)
         && (!s.mux || s.mux === name));
+      // Attached-client count where the backend reports it (tmux); null means
+      // unknown, never "nobody". Detached = alive with panes but no client:
+      // the agent is running where no terminal shows it (#55).
+      const attached = Number.isInteger(row.attached) ? row.attached : null;
       out.push({
         mux: name,
         name: row.name,
         exited: !!row.exited,
+        attached,
+        detached: attached === 0 && !row.exited && panes.length > 0,
         panes,
         records: records.map(r => ({
           key: r.key,

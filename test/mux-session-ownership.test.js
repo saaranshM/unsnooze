@@ -20,7 +20,7 @@ const DIR = mkdtempSync(join(tmpdir(), 'unsnooze-mux-own-'));
 process.env.UNSNOOZE_STATE_DIR = DIR;
 process.env.UNSNOOZE_NOTIFICATIONS = 'off';
 
-const { reap } = await import('../src/reap.js');
+const { reap, listOwnedSessions } = await import('../src/reap.js');
 const { recordOwnedSession, ownsSession, forgetSession } = await import('../src/mux-sessions.js');
 const { readState, updateState, upsertSession } = await import('../src/state.js');
 
@@ -96,4 +96,40 @@ test('a live state record naming the session counts as evidence', async () => {
   const claimed = Object.values(readState().sessions)
     .some(rec => rec.mux === 'tmux' && rec.muxSession === 'unsnooze-9');
   assert.equal(claimed, true, 'the state record is the second form of evidence reap accepts');
+});
+
+// #55 visibility: `sessions` says whether anyone is looking at a session.
+function sessionsMux(rows, panesBySession = {}) {
+  const mux = {
+    name: 'tmux',
+    available: () => true,
+    listSessions: async () => rows,
+    listSessionPanes: async name => panesBySession[name] || [],
+    bind: () => mux,
+  };
+  return mux;
+}
+
+test('listOwnedSessions passes the client count through and flags detached sessions', async () => {
+  const mux = sessionsMux([
+    { name: 'unsnooze', exited: false, attached: 1 },
+    { name: 'unsnooze-2', exited: false, attached: 0 },
+    { name: 'unsnooze-3', exited: false, attached: 0 },
+    { name: 'main', exited: false, attached: 0 },
+  ], { unsnooze: ['%1'], 'unsnooze-2': ['%4'] });
+  const owned = await listOwnedSessions({ muxNames: ['tmux'], getMux: () => mux });
+  const by = Object.fromEntries(owned.map(s => [s.name, s]));
+  assert.deepEqual(Object.keys(by), ['unsnooze', 'unsnooze-2', 'unsnooze-3'], 'user sessions stay out');
+  assert.equal(by.unsnooze.attached, 1);
+  assert.equal(by.unsnooze.detached, false);
+  assert.equal(by['unsnooze-2'].attached, 0);
+  assert.equal(by['unsnooze-2'].detached, true, 'alive, has panes, nobody attached');
+  assert.equal(by['unsnooze-3'].detached, false, 'no panes: nothing is running unseen');
+});
+
+test('listOwnedSessions reports attached: null where the backend cannot count clients', async () => {
+  const mux = sessionsMux([{ name: 'unsnooze', exited: false }], { unsnooze: ['3'] });
+  const [row] = await listOwnedSessions({ muxNames: ['zellij'], getMux: () => mux });
+  assert.equal(row.attached, null);
+  assert.equal(row.detached, false, 'unknown is never reported as detached');
 });
