@@ -23,7 +23,11 @@ const terminal = (over = {}) => JSON.stringify({
   ...over,
 });
 
-test('hc is available only when `hc --version` answers as herdr-core\'s hc', () => {
+
+// herdr-core is POSIX-only: on win32 hc reports itself unavailable and these
+// paths use POSIX separators.
+const POSIX_ONLY = process.platform === 'win32' ? 'herdr-core is POSIX-only' : false;
+test('hc is available only when `hc --version` answers as herdr-core\'s hc', { skip: POSIX_ONLY }, () => {
   let out = { status: 0, stdout: 'hc 0.1.23\n' };
   const spawner = fakeSpawner(() => out);
   const hc = createHc({ spawner, env: {} });
@@ -261,7 +265,7 @@ test('hc findSessionPanes finds the terminal whose shell is an ancestor of the c
   ]);
 });
 
-test('hc findSessionPanes reports the server it actually queried', async () => {
+test('hc findSessionPanes reports the server it actually queried', { skip: POSIX_ONLY }, async () => {
   const fixture = over => finderFixture({
     terminals: [{ address: 't1f', state: 'live' }],
     details: { t1f: { address: 't1f', pid: 901, labels: {} } },
@@ -298,7 +302,7 @@ test('hc findSessionPanes with no reachable herdr-core finds nothing rather than
   assert.equal(windows.spawner.calls.length, 0);
 });
 
-test('hc findSessionPanes reads the registry of the record\'s own Claude config dir', async () => {
+test('hc findSessionPanes reads the registry of the record\'s own Claude config dir', { skip: POSIX_ONLY }, async () => {
   const dirs = [];
   const hc = createHc({
     spawner: fakeSpawner(), env: {},
@@ -358,7 +362,7 @@ test('parseProcessTable reads `ps -o pid=,ppid=` output', () => {
 
 // --- is the agent really in the terminal HC_TERMINAL_ID names? ---
 
-test('hc runsProcess: the terminal\'s program must be an ancestor of the process', () => {
+test('hc runsProcess: the terminal\'s program must be an ancestor of the process', { skip: POSIX_ONLY }, () => {
   // claude 901 → launcher 900 → zsh 600 (t1f's shell)
   const parents = new Map([[901, 900], [900, 600], [600, 10], [10, 1], [950, 10]]);
   let reply = { status: 0, stdout: terminal({ pid: 600 }) };
@@ -380,7 +384,7 @@ test('hc runsProcess: the terminal\'s program must be an ancestor of the process
   assert.equal(hc.runsProcess(null, 901), false);
 });
 
-test('hc paneHoldsSession: false only when the conversation runs and not in this terminal', async () => {
+test('hc paneHoldsSession: false only when the conversation runs and not in this terminal', { skip: POSIX_ONLY }, async () => {
   const make = ({ pids = [901], parents, pid = 600, failGet = false }) => createHc({
     spawner: fakeSpawner(() => { if (failGet) throw new Error('exit 1'); return terminal({ pid }); }),
     env: {}, sessionPids: () => pids, processParents: async () => new Map(parents),
