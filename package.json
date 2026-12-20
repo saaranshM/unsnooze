@@ -61,6 +61,16 @@
     "url": "https://github.com/saaranshM/unsnooze/issues"
   },
   "homepage": "https://unsnooze.dev",
+  "funding": [
+    {
+      "type": "github",
+      "url": "https://github.com/sponsors/saaranshM"
+    },
+    {
+      "type": "buymeacoffee",
+      "url": "https://buymeacoffee.com/saaranshm"
+    }
+  ],
   "type": "module",
   "bin": {
     "unsnooze": "bin/unsnooze.js"

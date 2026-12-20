@@ -9,6 +9,7 @@ export const FOOT_LINKS = [
   ['https://www.npmjs.com/package/unsnooze', 'npm'],
   ['https://github.com/saaranshM/unsnooze/blob/main/SECURITY.md', 'security'],
   ['https://github.com/saaranshM/unsnooze/issues', 'issues'],
+  ['https://github.com/sponsors/saaranshM', 'sponsor'],
 ];
 
 // Closing CTA → the horizon the travelling sun sets on (#sun-anchor; a static

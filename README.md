@@ -150,6 +150,10 @@ More questions and troubleshooting: [unsnooze.dev/docs/troubleshooting](https://
 - [Troubleshooting & security](https://unsnooze.dev/docs/troubleshooting/) — including development setup
 - [Changelog](CHANGELOG.md)
 
+## Support
+
+unsnooze is free and maintained in my spare time. If it saves you a session (or some sleep), you can support it through [GitHub Sponsors](https://github.com/sponsors/saaranshM) or [Buy Me a Coffee](https://buymeacoffee.com/saaranshm).
+
 ## License
 
 [MIT](LICENSE)
