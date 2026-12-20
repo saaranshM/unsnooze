@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.22.1 — 2026-12-20
+
+unsnooze can now be sponsored.
+
+- `npm fund` lists GitHub Sponsors and Buy Me a Coffee, the repository shows
+  a Sponsor button, and the README and unsnooze.dev footer link to both.
+
 ## 1.22.0 — 2026-12-17
 
 herdr-core (the Herdr app's terminal server) is a new backend, Kimi Code 2.x
