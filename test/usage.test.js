@@ -617,6 +617,30 @@ test('statusline shim chains and is removable without clobbering unknown setting
   assert.equal(restored.statusLine.command, 'echo hello');
 });
 
+test('statusline shim leaves a settings.json it cannot parse alone', () => {
+  const settingsPath = join(DIR, 'claude-settings-jsonc.json');
+  const shimDir = join(DIR, 'claude-unsnooze-jsonc');
+  for (const text of ['{\n  // keep\n  "model": "opus",\n}\n', '[]\n', 'null\n']) {
+    writeFileSync(settingsPath, text);
+    assert.throws(() => installStatuslineShim({ settingsPath, shimDir }), /left unchanged/);
+    assert.throws(() => uninstallStatuslineShim({ settingsPath, shimDir }), /left unchanged/);
+    assert.equal(readFileSync(settingsPath, 'utf-8'), text);
+  }
+});
+
+test('statusline shim installs into a missing or empty settings.json', () => {
+  const settingsPath = join(DIR, 'claude-settings-empty.json');
+  const shimDir = join(DIR, 'claude-unsnooze-empty');
+  assert.equal(uninstallStatuslineShim({ settingsPath, shimDir }).removed, false);
+  for (const text of [null, '', ' \n']) {
+    rmSync(settingsPath, { force: true });
+    if (text !== null) writeFileSync(settingsPath, text);
+    installStatuslineShim({ settingsPath, shimDir });
+    const after = JSON.parse(readFileSync(settingsPath, 'utf-8'));
+    assert.match(after.statusLine.command, /statusline-shim\.js/);
+  }
+});
+
 test('formatWarnMessage nudges /compact notify-only', () => {
   const msg = formatWarnMessage({
     agent: 'claude',
