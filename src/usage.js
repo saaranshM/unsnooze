@@ -1319,18 +1319,31 @@ function backupOnce(filePath) {
   }
 }
 
+// Only a missing or blank file counts as empty. Anything else we cannot parse
+// (comments, a trailing comma) must not be overwritten.
+function readClaudeSettings(path) {
+  let text = '';
+  try {
+    text = readFileSync(path, 'utf-8');
+  } catch (err) {
+    if (err.code !== 'ENOENT') throw err;
+  }
+  if (!text.trim()) return {};
+  let settings;
+  try { settings = JSON.parse(text); } catch { /* reported below */ }
+  if (!settings || typeof settings !== 'object' || Array.isArray(settings)) {
+    // The parser's own message can quote the file, which may hold secrets.
+    throw new Error(`${path} is not a plain JSON object (comments and trailing commas are not supported); left unchanged`);
+  }
+  return settings;
+}
+
 export function installStatuslineShim({
   settingsPath = join(CLAUDE_DIR, 'settings.json'),
   shimDir = USAGE_STATUSLINE_DIR,
 } = {}) {
+  const settings = readClaudeSettings(settingsPath);
   const scriptPath = writeStatuslineShimScript(shimDir);
-  let settings = {};
-  try {
-    settings = JSON.parse(readFileSync(settingsPath, 'utf-8'));
-  } catch {
-    settings = {};
-  }
-  if (!settings || typeof settings !== 'object') settings = {};
 
   const existing = settings.statusLine;
   let originalCmd = '';
@@ -1374,12 +1387,7 @@ export function uninstallStatuslineShim({
   settingsPath = join(CLAUDE_DIR, 'settings.json'),
   shimDir = USAGE_STATUSLINE_DIR,
 } = {}) {
-  let settings = {};
-  try {
-    settings = JSON.parse(readFileSync(settingsPath, 'utf-8'));
-  } catch {
-    return { ok: true, removed: false };
-  }
+  const settings = readClaudeSettings(settingsPath);
   const cmd = settings?.statusLine?.command || settings?.statusLine || '';
   if (typeof cmd === 'string' && !(cmd.includes(SHIM_MARKER) || cmd.includes('statusline-shim.js'))) {
     return { ok: true, removed: false };
