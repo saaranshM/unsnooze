@@ -1310,6 +1310,24 @@ process.stdout.write('unsnooze ' + pct);
   return scriptPath;
 }
 
+// The wrapped command has to reach the shim unexpanded: inside double quotes
+// the outer shell ran its $(...) and $vars before the shim started. Windows
+// keeps the old form, since the shim's cmd.exe would not expand them itself.
+function chainedCommand(originalCmd, scriptPath, platform) {
+  const quoted = platform === 'win32'
+    ? JSON.stringify(originalCmd)
+    : `'${originalCmd.replaceAll("'", "'\\''")}'`;
+  return `UNSNOOZE_STATUSLINE_ORIG=${quoted} node ${JSON.stringify(scriptPath)}`;
+}
+
+function readStatuslineOriginal(shimDir) {
+  try {
+    return JSON.parse(readFileSync(join(shimDir, 'statusline-original.json'), 'utf-8'));
+  } catch {
+    return null;
+  }
+}
+
 function backupOnce(filePath) {
   const bak = `${filePath}.unsnooze.bak`;
   if (existsSync(filePath) && !existsSync(bak)) {
@@ -1322,6 +1340,7 @@ function backupOnce(filePath) {
 export function installStatuslineShim({
   settingsPath = join(CLAUDE_DIR, 'settings.json'),
   shimDir = USAGE_STATUSLINE_DIR,
+  platform = process.platform,
 } = {}) {
   const scriptPath = writeStatuslineShimScript(shimDir);
   let settings = {};
@@ -1341,27 +1360,31 @@ export function installStatuslineShim({
   }
   // Already our shim?
   if (originalCmd.includes(SHIM_MARKER) || originalCmd.includes('statusline-shim.js')) {
-    return { ok: true, already: true, scriptPath };
+    // Rewrite a command that an earlier version wrapped in double quotes, but
+    // only if nothing has edited it since.
+    const saved = readStatuslineOriginal(shimDir)?.command;
+    const fixed = saved && chainedCommand(saved, scriptPath, platform);
+    const old = saved && chainedCommand(saved, scriptPath, 'win32');
+    if (fixed === old || originalCmd !== old) return { ok: true, already: true, scriptPath };
+    existing.command = fixed;
+  } else {
+    backupOnce(settingsPath);
+    // Persist original so uninstall/chain can restore
+    const metaPath = join(shimDir, 'statusline-original.json');
+    mkdirSync(shimDir, { recursive: true });
+    writeFileSync(metaPath, JSON.stringify(
+      { command: originalCmd || null, statusLine: existing, at: Date.now() }, null, 2,
+    ));
+
+    settings.statusLine = {
+      // padding and any other display options stay in effect
+      ...(existing && typeof existing === 'object' ? existing : {}),
+      type: 'command',
+      command: originalCmd
+        ? chainedCommand(originalCmd, scriptPath, platform)
+        : `node ${JSON.stringify(scriptPath)}`,
+    };
   }
-
-  backupOnce(settingsPath);
-  // Persist original so uninstall/chain can restore
-  const metaPath = join(shimDir, 'statusline-original.json');
-  mkdirSync(shimDir, { recursive: true });
-  writeFileSync(metaPath, JSON.stringify({ command: originalCmd || null, at: Date.now() }, null, 2));
-
-  const command = originalCmd
-    ? `UNSNOOZE_STATUSLINE_ORIG=${JSON.stringify(originalCmd)} node ${JSON.stringify(scriptPath)}`
-    : `node ${JSON.stringify(scriptPath)}`;
-
-  settings.statusLine = {
-    type: 'command',
-    command,
-    // padding kept if Claude supports it — harmless
-    ...(existing && typeof existing === 'object' && existing.padding != null
-      ? { padding: existing.padding }
-      : {}),
-  };
 
   mkdirSync(dirname(settingsPath), { recursive: true });
   const tmp = `${settingsPath}.tmp.${process.pid}`;
@@ -1381,16 +1404,16 @@ export function uninstallStatuslineShim({
     return { ok: true, removed: false };
   }
   const cmd = settings?.statusLine?.command || settings?.statusLine || '';
-  if (typeof cmd === 'string' && !(cmd.includes(SHIM_MARKER) || cmd.includes('statusline-shim.js'))) {
+  if (typeof cmd !== 'string' || !(cmd.includes(SHIM_MARKER) || cmd.includes('statusline-shim.js'))) {
     return { ok: true, removed: false };
   }
-  let original = null;
-  try {
-    original = JSON.parse(readFileSync(join(shimDir, 'statusline-original.json'), 'utf-8'));
-  } catch { /* none */ }
+  const original = readStatuslineOriginal(shimDir);
 
-  if (original?.command) {
-    settings.statusLine = { type: 'command', command: original.command };
+  if (original?.statusLine !== undefined) {
+    settings.statusLine = original.statusLine;
+  } else if (original?.command) {
+    // Saved by an earlier version, which kept only the command.
+    settings.statusLine = { ...settings.statusLine, type: 'command', command: original.command };
   } else {
     delete settings.statusLine;
   }
