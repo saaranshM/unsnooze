@@ -1372,17 +1372,17 @@ export function installStatuslineShim({
     // Persist original so uninstall/chain can restore
     const metaPath = join(shimDir, 'statusline-original.json');
     mkdirSync(shimDir, { recursive: true });
-    writeFileSync(metaPath, JSON.stringify({ command: originalCmd || null, at: Date.now() }, null, 2));
+    writeFileSync(metaPath, JSON.stringify(
+      { command: originalCmd || null, statusLine: existing, at: Date.now() }, null, 2,
+    ));
 
     settings.statusLine = {
+      // padding and any other display options stay in effect
+      ...(existing && typeof existing === 'object' ? existing : {}),
       type: 'command',
       command: originalCmd
         ? chainedCommand(originalCmd, scriptPath, platform)
         : `node ${JSON.stringify(scriptPath)}`,
-      // padding kept if Claude supports it — harmless
-      ...(existing && typeof existing === 'object' && existing.padding != null
-        ? { padding: existing.padding }
-        : {}),
     };
   }
 
@@ -1404,13 +1404,16 @@ export function uninstallStatuslineShim({
     return { ok: true, removed: false };
   }
   const cmd = settings?.statusLine?.command || settings?.statusLine || '';
-  if (typeof cmd === 'string' && !(cmd.includes(SHIM_MARKER) || cmd.includes('statusline-shim.js'))) {
+  if (typeof cmd !== 'string' || !(cmd.includes(SHIM_MARKER) || cmd.includes('statusline-shim.js'))) {
     return { ok: true, removed: false };
   }
   const original = readStatuslineOriginal(shimDir);
 
-  if (original?.command) {
-    settings.statusLine = { type: 'command', command: original.command };
+  if (original?.statusLine !== undefined) {
+    settings.statusLine = original.statusLine;
+  } else if (original?.command) {
+    // Saved by an earlier version, which kept only the command.
+    settings.statusLine = { ...settings.statusLine, type: 'command', command: original.command };
   } else {
     delete settings.statusLine;
   }
