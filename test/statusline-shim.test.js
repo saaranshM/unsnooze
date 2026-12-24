@@ -18,7 +18,9 @@ import { execFileSync } from 'node:child_process';
 const DIR = mkdtempSync(join(tmpdir(), 'unsnooze-shim-'));
 process.env.UNSNOOZE_STATE_DIR = join(DIR, 'state');
 
-const { writeStatuslineShimScript } = await import('../src/usage.js');
+const {
+  writeStatuslineShimScript, installStatuslineShim, uninstallStatuslineShim,
+} = await import('../src/usage.js');
 
 after(() => rmSync(DIR, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }));
 
@@ -90,4 +92,86 @@ test('the shim repairs a drop directory left world-readable by an older install'
   const mode = p => statSync(p).mode & 0o777;
   assert.equal(mode(dropDir), 0o700, 'the drop directory is narrowed on the next run');
   assert.equal(mode(join(dropDir, 'usage-ab12cd34-5678-90ef-ab12-cd3456789012.json')), 0o600);
+});
+
+// --- wrapping an existing statusLine command ---
+
+function setup(statusLine) {
+  const home = mkdtempSync(join(DIR, 'chain-'));
+  const paths = { settingsPath: join(home, 'settings.json'), shimDir: join(home, 'shim') };
+  writeFileSync(paths.settingsPath, JSON.stringify({ statusLine }));
+  const read = () => JSON.parse(readFileSync(paths.settingsPath, 'utf8')).statusLine;
+  const run = () => execFileSync('sh', ['-c', read().command], {
+    input: '{"model":"Opus"}',
+    encoding: 'utf8',
+    env: { ...process.env, HOME: home },
+  });
+  return { home, paths, read, run };
+}
+
+const COMMANDS = [
+  'input=$(cat); echo "got $input"',
+  "x=1; echo '$x' \"$x\" `echo y` it\\'s",
+  'printf "%s\\n" "a\\\\b" \'c\\d\'\necho "$HOME" # done',
+];
+
+test('a chained command behaves as it did before', { skip: process.platform === 'win32' }, () => {
+  for (const command of COMMANDS) {
+    const { paths, read, run } = setup({ type: 'command', command });
+    const before = run();
+    installStatuslineShim(paths);
+    assert.equal(run(), before);
+    assert.equal(installStatuslineShim(paths).already, true);
+    assert.equal(run(), before);
+    uninstallStatuslineShim(paths);
+    assert.deepEqual(read(), { type: 'command', command });
+  }
+});
+
+test('uninstall restores every statusLine setting', () => {
+  const statusLine = { type: 'command', command: 'echo hi', padding: 0, refreshInterval: 5 };
+  const { paths, read } = setup(statusLine);
+  installStatuslineShim(paths);
+  assert.equal(read().refreshInterval, 5);
+  uninstallStatuslineShim(paths);
+  assert.deepEqual(read(), statusLine);
+});
+
+test('uninstall leaves a statusLine without a command alone', () => {
+  const { paths, read } = setup({ type: 'static', text: 'mine' });
+  assert.equal(uninstallStatuslineShim(paths).removed, false);
+  assert.deepEqual(read(), { type: 'static', text: 'mine' });
+});
+
+// What 1.22.1 and earlier wrote, on every platform.
+function oldInstall(command) {
+  const ctx = setup({ type: 'command', command: 'placeholder' });
+  const script = writeStatuslineShimScript(ctx.paths.shimDir);
+  writeFileSync(join(ctx.paths.shimDir, 'statusline-original.json'), JSON.stringify({ command }));
+  const wrapped = `UNSNOOZE_STATUSLINE_ORIG=${JSON.stringify(command)} node ${JSON.stringify(script)}`;
+  writeFileSync(ctx.paths.settingsPath, JSON.stringify({
+    statusLine: { type: 'command', command: wrapped, padding: 1 },
+  }));
+  return { ...ctx, wrapped };
+}
+
+test('installing again repairs a command an earlier version wrapped', () => {
+  const { paths, read } = oldInstall(COMMANDS[0]);
+  assert.equal(installStatuslineShim({ ...paths, platform: 'linux' }).already, false);
+  assert.match(read().command, /^UNSNOOZE_STATUSLINE_ORIG='input=\$\(cat\)/);
+  assert.equal(read().padding, 1);
+  uninstallStatuslineShim(paths);
+  assert.deepEqual(read(), { type: 'command', command: COMMANDS[0], padding: 1 });
+});
+
+test('installing again leaves an edited wrapper, and Windows, as they are', () => {
+  const edited = oldInstall(COMMANDS[0]);
+  const settings = { statusLine: { type: 'command', command: `${edited.wrapped} --mine` } };
+  writeFileSync(edited.paths.settingsPath, JSON.stringify(settings));
+  assert.equal(installStatuslineShim({ ...edited.paths, platform: 'linux' }).already, true);
+  assert.deepEqual(edited.read(), settings.statusLine);
+
+  const windows = oldInstall(COMMANDS[0]);
+  assert.equal(installStatuslineShim({ ...windows.paths, platform: 'win32' }).already, true);
+  assert.equal(windows.read().command, windows.wrapped);
 });
